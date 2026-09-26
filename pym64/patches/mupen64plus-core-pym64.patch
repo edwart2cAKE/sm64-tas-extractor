@@ -1,0 +1,531 @@
+diff --git a/src/api/api_export.ver b/src/api/api_export.ver
+index 289adf2..adc6f60 100644
+--- a/src/api/api_export.ver
++++ b/src/api/api_export.ver
+@@ -35,6 +35,10 @@ CoreAttachPlugin;
+ CoreCheatEnabled;
+ CoreDetachPlugin;
+ CoreDoCommand;
++CoreSetInterruptHook;
++CoreStateMemSize;
++CoreStateSaveMem;
++CoreStateLoadMem;
+ CoreErrorMessage;
+ CoreGetAPIVersions;
+ CoreGetRomSettings;
+diff --git a/src/api/frontend.c b/src/api/frontend.c
+index d9cc152..74268b7 100644
+--- a/src/api/frontend.c
++++ b/src/api/frontend.c
+@@ -171,6 +171,36 @@ EXPORT m64p_error CALL CoreDetachPlugin(m64p_plugin_type PluginType)
+     return plugin_connect(PluginType, NULL);
+ }
+ 
++/* ---------------- pym64 patch ---------------- */
++EXPORT m64p_error CALL CoreSetInterruptHook(pym64_interrupt_hook hook, void *ctx)
++{
++    g_InterruptHookCtx = ctx;
++    g_InterruptHook = hook;
++    return M64ERR_SUCCESS;
++}
++
++EXPORT size_t CALL CoreStateMemSize(void)
++{
++    if (!g_EmulatorRunning)
++        return 0;
++    return savestates_mem_size();
++}
++
++/* Must be called from the interrupt hook with safe != 0 (emulation thread). */
++EXPORT m64p_error CALL CoreStateSaveMem(unsigned char *buf, size_t cap, size_t *out_size)
++{
++    if (!g_EmulatorRunning)
++        return M64ERR_INVALID_STATE;
++    return savestates_save_mem(buf, cap, out_size) ? M64ERR_SUCCESS : M64ERR_INPUT_INVALID;
++}
++
++EXPORT m64p_error CALL CoreStateLoadMem(const unsigned char *buf, size_t size)
++{
++    if (!g_EmulatorRunning)
++        return M64ERR_INVALID_STATE;
++    return savestates_load_mem(buf, size) ? M64ERR_SUCCESS : M64ERR_INPUT_INVALID;
++}
++
+ EXPORT m64p_error CALL CoreDoCommand(m64p_command Command, int ParamInt, void *ParamPtr)
+ {
+     m64p_error rval;
+diff --git a/src/device/r4300/interrupt.c b/src/device/r4300/interrupt.c
+index 9c81a18..92c4c46 100644
+--- a/src/device/r4300/interrupt.c
++++ b/src/device/r4300/interrupt.c
+@@ -581,6 +581,7 @@ void gen_interrupt(struct r4300_core* r4300)
+         return;
+     }
+ 
++    unsigned int pym64_event_type = r4300->cp0.q.first->data.type;
+     switch (r4300->cp0.q.first->data.type)
+     {
+         case VI_INT:
+@@ -668,8 +669,11 @@ void gen_interrupt(struct r4300_core* r4300)
+         if (savestates_get_job() == savestates_job_save)
+         {
+             savestates_save();
+-            return;
+         }
+     }
++
++    if (g_InterruptHook != NULL)
++        g_InterruptHook(g_InterruptHookCtx, pym64_event_type,
++                        !r4300->cp0.interrupt_unsafe_state);
+ }
+ 
+diff --git a/src/device/r4300/r4300_core.c b/src/device/r4300/r4300_core.c
+index 76e9f50..c7595e9 100644
+--- a/src/device/r4300/r4300_core.c
++++ b/src/device/r4300/r4300_core.c
+@@ -456,6 +456,8 @@ void generic_jump_to(struct r4300_core* r4300, uint32_t address)
+ /* XXX: not really a good interface but it gets the job done... */
+ void savestates_load_set_pc(struct r4300_core* r4300, uint32_t pc)
+ {
+-    generic_jump_to(r4300, pc);
++    /* pym64 patch: invalidate *before* jumping, otherwise the block at the
++     * loaded PC keeps code compiled from the pre-load RDRAM contents. */
+     invalidate_r4300_cached_code(r4300, 0, 0);
++    generic_jump_to(r4300, pc);
+ }
+diff --git a/src/main/main.c b/src/main/main.c
+index 87dab35..f41828b 100644
+--- a/src/main/main.c
++++ b/src/main/main.c
+@@ -94,6 +94,8 @@
+ m64p_handle g_CoreConfig = NULL;
+ 
+ m64p_frame_callback g_FrameCallback = NULL;
++pym64_interrupt_hook g_InterruptHook = NULL;
++void *g_InterruptHookCtx = NULL;
+ 
+ int         g_RomWordsLittleEndian = 0; // after loading, ROM words are in native N64 byte order (big endian). We will swap them on x86
+ int         g_EmulatorRunning = 0;      // need separate boolean to tell if emulator is running, since --nogui doesn't use a thread
+diff --git a/src/main/main.h b/src/main/main.h
+index 41f452a..d4bee86 100644
+--- a/src/main/main.h
++++ b/src/main/main.h
+@@ -60,6 +60,12 @@ const char* get_savesrampath(void);
+ const char* get_savestatefilename(void);
+ 
+ void new_frame(void);
++
++/* pym64 patch: frontend hook called at the end of every r4300 interrupt
++ * (gen_interrupt). 'safe' is 1 when savestates may be taken/loaded. */
++typedef void (*pym64_interrupt_hook)(void *ctx, unsigned int event_type, int safe);
++extern pym64_interrupt_hook g_InterruptHook;
++extern void *g_InterruptHookCtx;
+ void new_vi(void);
+ 
+ void main_switch_next_pak(int control_id);
+diff --git a/src/main/savestates.c b/src/main/savestates.c
+index 646abb0..96cec40 100644
+--- a/src/main/savestates.c
++++ b/src/main/savestates.c
+@@ -41,6 +41,8 @@
+ #include "api/m64p_types.h"
+ #include "backends/api/storage_backend.h"
+ #include "device/device.h"
++#include "device/r4300/cached_interp.h"
++#include "device/r4300/r4300_core.h"
+ #include "main/list.h"
+ #include "main/main.h"
+ #include "osal/files.h"
+@@ -70,6 +72,66 @@ static int autoinc_save_slot = 0;
+ 
+ static SDL_mutex *savestates_lock;
+ 
++/* pym64 patch: in-memory savestate plumbing */
++#define PYM64_M64P_BODY_SIZE (16788288 + 1024 + 4 + 4096)
++static int l_mem_active = 0;               /* 1 while a mem save/load is running */
++static unsigned char *l_mem_save_buf = NULL;
++static size_t l_mem_save_len = 0;
++static const unsigned char *l_mem_load_buf = NULL;
++static size_t l_mem_load_size = 0;
++static size_t l_mem_load_pos = 0;
++static char l_mem_dummy_file = 0;
++static int l_mem_partial_invalidate = 0;
++static char l_mem_name[] = "<memory>";
++
++static gzFile ss_open(const char *path)
++{
++    if (l_mem_active) { l_mem_load_pos = 0; return (gzFile)&l_mem_dummy_file; }
++    return osal_gzopen(path, "rb");
++}
++static int ss_read(gzFile f, void *dst, unsigned len)
++{
++    if (l_mem_active)
++    {
++        size_t avail = l_mem_load_size - l_mem_load_pos;
++        if (len > avail) len = (unsigned)avail;
++        memcpy(dst, l_mem_load_buf + l_mem_load_pos, len);
++        l_mem_load_pos += len;
++        return (int)len;
++    }
++    return gzread(f, dst, len);
++}
++static int ss_close(gzFile f)
++{
++    if (l_mem_active) return 0;
++    return gzclose(f);
++}
++
++/* cartridge save memory (EEPROM / SRAM / FlashRAM) is not part of the
++ * stock savestate; append it so branches of a search can't leak into each
++ * other through in-game saves. */
++struct pym64_storage_ref { void *storage; const struct storage_backend_interface *istorage; };
++static int pym64_cart_storages(struct device *dev, struct pym64_storage_ref out[3])
++{
++    out[0].storage = dev->cart.eeprom.storage;   out[0].istorage = dev->cart.eeprom.istorage;
++    out[1].storage = dev->cart.sram.storage;     out[1].istorage = dev->cart.sram.istorage;
++    out[2].storage = dev->cart.flashram.storage; out[2].istorage = dev->cart.flashram.istorage;
++    return 3;
++}
++static size_t pym64_cart_trailer_size(struct device *dev)
++{
++    struct pym64_storage_ref refs[3];
++    size_t total = 4;
++    int i, n = pym64_cart_storages(dev, refs);
++    for (i = 0; i < n; ++i)
++    {
++        total += 4;
++        if (refs[i].istorage != NULL && refs[i].storage != NULL)
++            total += refs[i].istorage->size(refs[i].storage);
++    }
++    return total;
++}
++
+ struct savestate_work {
+     char *filepath;
+     char *data;
+@@ -203,7 +265,7 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
+ 
+     SDL_LockMutex(savestates_lock);
+ 
+-    f = osal_gzopen(filepath, "rb");
++    f = ss_open(filepath);
+     if(f==NULL)
+     {
+         main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Could not open state file: %s", filepath);
+@@ -212,10 +274,10 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
+     }
+ 
+     /* Read and check Mupen64Plus magic number. */
+-    if (gzread(f, header, 44) != 44)
++    if (ss_read(f, header, 44) != 44)
+     {
+         main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Could not read header from state file %s", filepath);
+-        gzclose(f);
++        ss_close(f);
+         SDL_UnlockMutex(savestates_lock);
+         return 0;
+     }
+@@ -224,7 +286,7 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
+     if(strncmp((char *)curr, savestate_magic, 8)!=0)
+     {
+         main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "State file: %s is not a valid Mupen64plus savestate.", filepath);
+-        gzclose(f);
++        ss_close(f);
+         SDL_UnlockMutex(savestates_lock);
+         return 0;
+     }
+@@ -237,7 +299,7 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
+     if((version >> 16) != (savestate_latest_version >> 16))
+     {
+         main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "State version (%08x) isn't compatible. Please update Mupen64Plus.", version);
+-        gzclose(f);
++        ss_close(f);
+         SDL_UnlockMutex(savestates_lock);
+         return 0;
+     }
+@@ -245,7 +307,7 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
+     if(memcmp((char *)curr, ROM_SETTINGS.MD5, 32))
+     {
+         main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "State ROM MD5 does not match current ROM.");
+-        gzclose(f);
++        ss_close(f);
+         SDL_UnlockMutex(savestates_lock);
+         return 0;
+     }
+@@ -253,55 +315,61 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
+ 
+     /* Read the rest of the savestate */
+     savestateSize = 16788244;
+-    savestateData = curr = (unsigned char *)malloc(savestateSize);
++    if (l_mem_active && l_mem_load_size >= 44 + savestateSize)
++    {
++        /* zero-copy: parse straight out of the caller's buffer */
++        savestateData = curr = (unsigned char *)(l_mem_load_buf + 44);
++    }
++    else
++        savestateData = curr = (unsigned char *)malloc(savestateSize);
+     if (savestateData == NULL)
+     {
+         main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Insufficient memory to load state.");
+-        gzclose(f);
++        ss_close(f);
+         SDL_UnlockMutex(savestates_lock);
+         return 0;
+     }
+     if (version == 0x00010000) /* original savestate version */
+     {
+-        if (gzread(f, savestateData, savestateSize) != (int)savestateSize ||
+-            (gzread(f, queue, sizeof(queue)) % 4) != 0)
++        if ((l_mem_active ? ((l_mem_load_pos += savestateSize), 0) : (ss_read(f, savestateData, savestateSize) != (int)savestateSize)) ||
++            (ss_read(f, queue, sizeof(queue)) % 4) != 0)
+         {
+             main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Could not read Mupen64Plus savestate 1.0 data from %s", filepath);
+-            free(savestateData);
+-            gzclose(f);
++            if (!l_mem_active) free(savestateData);
++            ss_close(f);
+             SDL_UnlockMutex(savestates_lock);
+             return 0;
+         }
+     }
+     else if (version == 0x00010100) // saves entire eventqueue plus 4-byte using_tlb flags
+     {
+-        if (gzread(f, savestateData, savestateSize) != (int)savestateSize ||
+-            gzread(f, queue, sizeof(queue)) != sizeof(queue) ||
+-            gzread(f, using_tlb_data, sizeof(using_tlb_data)) != sizeof(using_tlb_data))
++        if ((l_mem_active ? ((l_mem_load_pos += savestateSize), 0) : (ss_read(f, savestateData, savestateSize) != (int)savestateSize)) ||
++            ss_read(f, queue, sizeof(queue)) != sizeof(queue) ||
++            ss_read(f, using_tlb_data, sizeof(using_tlb_data)) != sizeof(using_tlb_data))
+         {
+             main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Could not read Mupen64Plus savestate 1.1 data from %s", filepath);
+-            free(savestateData);
+-            gzclose(f);
++            if (!l_mem_active) free(savestateData);
++            ss_close(f);
+             SDL_UnlockMutex(savestates_lock);
+             return 0;
+         }
+     }
+     else // version >= 0x00010200  saves entire eventqueue, 4-byte using_tlb flags and extra state
+     {
+-        if (gzread(f, savestateData, savestateSize) != (int)savestateSize ||
+-            gzread(f, queue, sizeof(queue)) != sizeof(queue) ||
+-            gzread(f, using_tlb_data, sizeof(using_tlb_data)) != sizeof(using_tlb_data) ||
+-            gzread(f, data_0001_0200, sizeof(data_0001_0200)) != sizeof(data_0001_0200))
++        if ((l_mem_active ? ((l_mem_load_pos += savestateSize), 0) : (ss_read(f, savestateData, savestateSize) != (int)savestateSize)) ||
++            ss_read(f, queue, sizeof(queue)) != sizeof(queue) ||
++            ss_read(f, using_tlb_data, sizeof(using_tlb_data)) != sizeof(using_tlb_data) ||
++            ss_read(f, data_0001_0200, sizeof(data_0001_0200)) != sizeof(data_0001_0200))
+         {
+             main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "Could not read Mupen64Plus savestate 1.2+ data from %s", filepath);
+-            free(savestateData);
+-            gzclose(f);
++            if (!l_mem_active) free(savestateData);
++            ss_close(f);
+             SDL_UnlockMutex(savestates_lock);
+             return 0;
+         }
+     }
+ 
+-    gzclose(f);
++    ss_close(f);
+     SDL_UnlockMutex(savestates_lock);
+ 
+     // Parse savestate
+@@ -419,7 +487,32 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
+     dev->dp.dps_regs[DPS_BUFTEST_ADDR_REG] = GETDATA(curr, uint32_t);
+     dev->dp.dps_regs[DPS_BUFTEST_DATA_REG] = GETDATA(curr, uint32_t);
+ 
+-    COPYARRAY(dev->rdram.dram, curr, uint32_t, RDRAM_MAX_SIZE/4);
++    if (l_mem_active && dev->r4300.emumode != EMUMODE_PURE_INTERPRETER)
++    {
++        /* pym64 patch: only copy/invalidate the 4 KB pages that differ, so
++         * code compiled for unchanged pages survives the load (a full
++         * invalidation makes the next frames recompile everything). */
++        const unsigned char *src = (const unsigned char *)GETARRAY(curr, uint32_t, RDRAM_MAX_SIZE/4);
++        unsigned char *dst = (unsigned char *)dev->rdram.dram;
++        size_t page;
++        for (page = 0; page < RDRAM_MAX_SIZE; page += 0x1000)
++        {
++            if (memcmp(dst + page, src + page, 0x1000) != 0)
++            {
++                memcpy(dst + page, src + page, 0x1000);
++                invalidate_r4300_cached_code(&dev->r4300, 0x80000000 + (uint32_t)page, 0x1000);
++                invalidate_r4300_cached_code(&dev->r4300, 0xa0000000 + (uint32_t)page, 0x1000);
++            }
++        }
++        /* TLB-mapped code can't be tracked per page: drop it all */
++        memset(dev->r4300.cached_interp.invalid_code, 1, 0x80000);
++        memset(dev->r4300.cached_interp.invalid_code + 0xC0000, 1, 0x40000);
++        l_mem_partial_invalidate = 1;
++    }
++    else
++    {
++        COPYARRAY(dev->rdram.dram, curr, uint32_t, RDRAM_MAX_SIZE/4);
++    }
+     COPYARRAY(dev->sp.mem, curr, uint32_t, SP_MEM_SIZE/4);
+     COPYARRAY(dev->pif.ram, curr, uint8_t, PIF_RAM_SIZE);
+ 
+@@ -471,7 +564,13 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
+         dev->r4300.cp0.tlb.entries[i].phys_odd = GETDATA(curr, uint32_t);
+     }
+ 
+-    savestates_load_set_pc(&dev->r4300, GETDATA(curr, uint32_t));
++    if (l_mem_partial_invalidate)
++    {
++        l_mem_partial_invalidate = 0;
++        generic_jump_to(&dev->r4300, GETDATA(curr, uint32_t));
++    }
++    else
++        savestates_load_set_pc(&dev->r4300, GETDATA(curr, uint32_t));
+ 
+     *r4300_cp0_next_interrupt(&dev->r4300.cp0) = GETDATA(curr, uint32_t);
+     curr += 4; /* here there used to be next_vi */
+@@ -954,7 +1053,31 @@ static int savestates_load_m64p(struct device* dev, char *filepath)
+ 
+     *r4300_cp0_last_addr(&dev->r4300.cp0) = *r4300_pc(&dev->r4300);
+ 
+-    free(savestateData);
++    if (l_mem_active)
++    {
++        /* pym64 trailer: u32 count, then per storage: u32 size + bytes */
++        const unsigned char *t = l_mem_load_buf + l_mem_load_pos;
++        const unsigned char *tend = l_mem_load_buf + l_mem_load_size;
++        struct pym64_storage_ref refs[3];
++        int n = pym64_cart_storages(dev, refs);
++        if (t + 4 <= tend)
++        {
++            uint32_t cnt, k;
++            memcpy(&cnt, t, 4); t += 4;
++            for (k = 0; k < cnt && t + 4 <= tend; ++k)
++            {
++                uint32_t sz;
++                memcpy(&sz, t, 4); t += 4;
++                if (t + sz > tend) break;
++                if ((int)k < n && refs[k].istorage != NULL && refs[k].storage != NULL &&
++                    refs[k].istorage->size(refs[k].storage) == sz && sz > 0)
++                    memcpy(refs[k].istorage->data(refs[k].storage), t, sz);
++                t += sz;
++            }
++        }
++    }
++
++    if (!l_mem_active) free(savestateData);
+     main_message(M64MSG_STATUS, OSD_BOTTOM_LEFT, "State loaded from: %s", namefrompath(filepath));
+     return 1;
+ }
+@@ -1538,16 +1661,19 @@ static int savestates_save_m64p(const struct device* dev, char *filepath)
+         return 0;
+     }
+ 
+-    save->filepath = strdup(filepath);
++    save->filepath = (filepath != NULL) ? strdup(filepath) : NULL;
+ 
+-    if(autoinc_save_slot)
++    if(autoinc_save_slot && !l_mem_active)
+         savestates_inc_slot();
+ 
+     save_eventqueue_infos(&dev->r4300.cp0, queue);
+ 
+     // Allocate memory for the save state data
+     save->size = 16788288 + sizeof(queue) + 4 + 4096;
+-    save->data = curr = malloc(save->size);
++    if (l_mem_active)
++        save->data = curr = (char *)l_mem_save_buf;
++    else
++        save->data = curr = malloc(save->size);
+     if (save->data == NULL)
+     {
+         free(save->filepath);
+@@ -1916,6 +2042,29 @@ static int savestates_save_m64p(const struct device* dev, char *filepath)
+     PUTDATA(curr, uint64_t, *r4300_cp0_latch((struct cp0*)&dev->r4300.cp0));
+     PUTDATA(curr, uint64_t, *r4300_cp2_latch((struct cp2*)&dev->r4300.cp2));
+ 
++    if (l_mem_active)
++    {
++        /* pym64: body is fixed size; append cart storage trailer */
++        struct pym64_storage_ref refs[3];
++        int n = pym64_cart_storages((struct device*)dev, refs);
++        uint32_t cnt = (uint32_t)n;
++        unsigned char *t = (unsigned char *)save->data + save->size;
++        int k;
++        memcpy(t, &cnt, 4); t += 4;
++        for (k = 0; k < n; ++k)
++        {
++            uint32_t sz = 0;
++            if (refs[k].istorage != NULL && refs[k].storage != NULL)
++                sz = (uint32_t)refs[k].istorage->size(refs[k].storage);
++            memcpy(t, &sz, 4); t += 4;
++            if (sz > 0) { memcpy(t, refs[k].istorage->data(refs[k].storage), sz); t += sz; }
++        }
++        l_mem_save_len = (size_t)(t - (unsigned char *)save->data);
++        free(save->filepath);
++        free(save);
++        return 1;
++    }
++
+     init_work(&save->work, savestates_save_m64p_work);
+     queue_work(&save->work);
+ 
+@@ -2214,3 +2363,43 @@ void savestates_deinit(void)
+     SDL_DestroyMutex(savestates_lock);
+     savestates_clear_job();
+ }
++
++
++/* ---------------- pym64 patch: in-memory savestates ---------------- */
++size_t savestates_mem_size(void)
++{
++    /* the body size already includes the 44-byte header */
++    return PYM64_M64P_BODY_SIZE + pym64_cart_trailer_size(&g_dev);
++}
++
++int savestates_save_mem(unsigned char *buf, size_t cap, size_t *out_size)
++{
++    int ret;
++    size_t need = savestates_mem_size();
++    if (out_size) *out_size = need;
++    if (buf == NULL || cap < need)
++        return 0;
++    l_mem_active = 1;
++    l_mem_save_buf = buf;
++    l_mem_save_len = 0;
++    ret = savestates_save_m64p(&g_dev, NULL);
++    l_mem_active = 0;
++    l_mem_save_buf = NULL;
++    if (out_size) *out_size = l_mem_save_len;
++    return ret;
++}
++
++int savestates_load_mem(const unsigned char *buf, size_t size)
++{
++    int ret;
++    if (buf == NULL || size < PYM64_M64P_BODY_SIZE)
++        return 0;
++    l_mem_active = 1;
++    l_mem_load_buf = buf;
++    l_mem_load_size = size;
++    l_mem_load_pos = 0;
++    ret = savestates_load_m64p(&g_dev, l_mem_name);
++    l_mem_active = 0;
++    l_mem_load_buf = NULL;
++    return ret;
++}
+diff --git a/src/main/savestates.h b/src/main/savestates.h
+index ae10352..f967dca 100644
+--- a/src/main/savestates.h
++++ b/src/main/savestates.h
+@@ -53,5 +53,13 @@ unsigned int savestates_get_slot(void);
+ void savestates_set_autoinc_slot(int b);
+ void savestates_inc_slot(void);
+ 
++/* pym64 patch: synchronous in-memory savestates (m64p format, uncompressed,
++ * followed by a trailer holding the cartridge save memory).
++ * Only call these from a safe point on the emulation thread (the interrupt
++ * hook installed with CoreSetInterruptHook, when its "safe" argument is 1). */
++size_t savestates_mem_size(void);
++int savestates_save_mem(unsigned char *buf, size_t cap, size_t *out_size);
++int savestates_load_mem(const unsigned char *buf, size_t size);
++
+ #endif /* __SAVESTAVES_H__ */
+ 

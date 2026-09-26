@@ -1,0 +1,191 @@
+"""Video / alignment pipeline: tasx.observe features, tasx.video, tasx.align."""
+import numpy as np
+import pytest
+
+from tasx.observe import (EMU_H, EMU_W, VIEW_BOTTOM, VIEW_TOP, downscale, features_from_small,
+                          frame_features, pixel_distance)
+
+av = pytest.importorskip("av")
+cv2 = pytest.importorskip("cv2")
+
+from tasx.align.calibrate import (EMU_VIEW, detect_bbox, fit_color, geometry_from_bbox,  # noqa: E402
+                                  refine_geometry_ecc)
+from tasx.align.timemap import TimeMap, frame_vis_rel, offset_costs, video_targets  # noqa: E402
+from tasx.video.features import ColorModel, Geometry, duplicates, features  # noqa: E402
+from tasx.video.reader import iter_frames, probe  # noqa: E402
+from tasx.video.writer import VideoWriter  # noqa: E402
+
+
+def _scene(seed=0, h=EMU_H, w=EMU_W):
+    """A textured 640x480 frame with SM64's black letterbox."""
+    rng = np.random.default_rng(seed)
+    base = cv2.resize(rng.integers(0, 256, (24, 32, 3)).astype(np.uint8), (w, h), interpolation=cv2.INTER_CUBIC)
+    img = base.copy()
+    img[:16] = 0
+    img[464:] = 0
+    img[:, 639] = 0
+    return img
+
+
+def test_downscale_is_block_mean():
+    img = np.random.default_rng(0).integers(0, 256, (480, 640, 3), dtype=np.uint8)
+    ref = img.astype(np.float32).reshape(60, 8, 80, 8, 3).mean(axis=(1, 3))
+    assert np.abs(downscale(img) - ref).max() < 1e-4
+
+
+def test_letterbox_rows_are_ignored():
+    a = _scene()
+    b = a.copy()
+    b[0, 200:400] = (255, 0, 0)          # stale pixels Rice leaves in the letterbox
+    b[470:, :] = 90
+    assert pixel_distance(frame_features(a), frame_features(b)) == 0.0
+    f = frame_features(a)
+    assert not f[:, :VIEW_TOP].any() and not f[:, VIEW_BOTTOM:].any()
+
+
+def test_geometry_identity_matches_emulator_features():
+    img = _scene(1)
+    small = Geometry.identity().to_emu(img)
+    assert np.abs(small - downscale(img)).max() < 1e-3
+    assert pixel_distance(features_from_small(small), frame_features(img)) < 1e-9
+
+
+def test_geometry_padding_outside_video():
+    img = _scene(2)
+    g = Geometry(-8, -8, EMU_W, EMU_H)       # emulator frame hangs over the top-left edge
+    s = g.to_emu(img)
+    assert s.shape == (60, 80, 3) and s[0, 0].max() < 64
+
+
+def test_bbox_and_geometry_upscaled_pillarbox():
+    frames = []
+    for seed in range(4):
+        e = _scene(seed)
+        up = cv2.resize(e, (1440, 1080), interpolation=cv2.INTER_LANCZOS4)
+        v = np.zeros((1080, 1920, 3), np.uint8)
+        v[:, 240:1680] = up
+        frames.append(v)
+    bbox = detect_bbox(frames)
+    assert abs(bbox[0] - 240) <= 2 and abs(bbox[1] - 36) <= 2 and abs(bbox[3] - 1044) <= 2
+    g = geometry_from_bbox(bbox)
+    assert abs(g.x - 240) < 3 and abs(g.y) < 3 and abs(g.w - 1440) < 6 and abs(g.h - 1080) < 6
+    d = pixel_distance(features_from_small(g.to_emu(frames[0])), frame_features(_scene(0)))
+    assert d < 0.01
+
+
+def test_ecc_recovers_offset():
+    e = _scene(5)
+    true = Geometry(12.0, 7.0, 960.0, 720.0)
+    M = np.array([[true.w / EMU_W, 0, true.x], [0, true.h / EMU_H, true.y]], np.float32)
+    v = cv2.warpAffine(e, M, (1000, 760), flags=cv2.INTER_LINEAR)
+    g, cc = refine_geometry_ecc(v, e, Geometry(9.0, 10.0, 955.0, 725.0))
+    assert cc > 0.95
+    assert abs(g.x - true.x) < 1 and abs(g.y - true.y) < 1 and abs(g.w - true.w) < 2
+
+
+def test_color_fit_recovers_gain_offset():
+    rng = np.random.default_rng(3)
+    emu = rng.uniform(0, 255, (5, 60, 80, 3)).astype(np.float32)
+    gain, off = np.array([0.9, 1.1, 0.8]), np.array([5.0, -3.0, 10.0])
+    vid = (emu - off) / gain                  # emu = gain * vid + off
+    m = fit_color(vid, emu)
+    assert np.allclose(m.gain, gain, atol=1e-3) and np.allclose(m.offset, off, atol=0.05)
+    assert np.abs(m.apply(vid) - emu).max() < 0.1
+
+
+def test_duplicates():
+    s = np.random.default_rng(0).uniform(0, 255, (4, 60, 80, 3)).astype(np.float32)
+    s = s[[0, 0, 1, 2]] + 0.1
+    assert duplicates(s).tolist() == [False, True, False, False]
+
+
+def test_video_targets_30fps_fallback():
+    pts = np.arange(10) / 30.0
+    feats = np.arange(10, dtype=np.float32)[:, None, None, None] * np.ones((1, 2, 60, 80), np.float32)
+    # frames on odd VIs: the poll VI (even) takes the frame of the next VI
+    tg = video_targets(TimeMap(101, 0.0), pts, feats)
+    assert tg[100][0, 0, 0] == 0 and tg[101][0, 0, 0] == 0 and tg[102][0, 0, 0] == 1
+    tg = video_targets(TimeMap(100, 0.0), pts, feats, vi_min=100, vi_max=110)
+    assert tg[100][0, 0, 0] == 0 and tg[104][0, 0, 0] == 2 and 99 not in tg
+
+
+def test_offset_costs_finds_planted_offset():
+    rng = np.random.default_rng(0)
+    ref = {v: features_from_small(rng.uniform(0, 255, (60, 80, 3))) for v in range(500, 540)}
+    vfeats, pts = [], []
+    for k in range(80):                    # 30 fps video whose frame 0 shows VI 489
+        v = 489 + 2 * k
+        vfeats.append(ref[v] if v in ref else features_from_small(rng.uniform(0, 255, (60, 80, 3))))
+        pts.append(k / 30.0 + 0.5)
+    costs = offset_costs(frame_vis_rel(np.array(pts)), np.stack(vfeats), ref)
+    assert costs[0][1] == 489 and costs[0][0] < 1e-9
+
+
+def test_writer_reader_lossless_round_trip(tmp_path):
+    frames = [_scene(s) for s in range(5)]
+    p = tmp_path / "t.mkv"
+    with VideoWriter(p, fps=60) as w:
+        for f in frames:
+            w.write(f)
+    got = list(iter_frames(p))
+    assert len(got) == 5
+    assert all(np.array_equal(f, g[2]) for f, g in zip(frames, got))
+    rel = frame_vis_rel(np.array([g[1] for g in got]))
+    assert rel.tolist() == [0, 1, 2, 3, 4]
+    assert probe(p).width == 640
+    assert [i for i, _, _ in iter_frames(p, only={1, 3})] == [1, 3]
+
+
+def test_features_with_color_model():
+    s = np.random.default_rng(1).uniform(0, 200, (2, 60, 80, 3)).astype(np.float32)
+    f0 = features(s)
+    f1 = features(s * 0.5 - 3.0, ColorModel([2.0, 2.0, 2.0], [6.0, 6.0, 6.0]))
+    assert np.abs(f0 - f1).max() < 1e-4
+
+
+# ---------------------------------------------------------------------------
+# emulator (skipped without a ROM)
+
+
+def test_render_and_calibrate_state_start(emu, ingame, tmp_path):
+    from pym64 import Input
+    from tasx.align.calibrate import calibrate, targets_from_video
+    from tasx.groundtruth import record
+    from tasx.video.render import render_run
+
+    inputs = [Input(y=127)] * 12 + [Input("A", y=127)] * 4 + [Input(x=90, y=40)] * 8
+    gt = record(emu, ingame, inputs)
+    vals = np.array([i.value for i in inputs], np.uint32)
+    meta = render_run(emu, vals, tmp_path / "gt.mkv", start=ingame)
+    assert meta["first_vi"] == ingame.vi_count + 2 and meta["final_hash"] == int(gt["hash"][-1])
+    assert meta["poll_vis"] == gt["vi"].tolist()
+    cal = calibrate(tmp_path / "gt.mkv", emu, ingame, "state", cache_dir=tmp_path / "c", log=lambda s: None)
+    tg = targets_from_video(tmp_path / "gt.mkv", cal, cache_dir=tmp_path / "c")
+    # in sync, video targets equal the directly recorded features exactly
+    ds = [pixel_distance(tg[int(v)], gt["pix"][i]) for i, v in enumerate(gt["vi"])]
+    assert max(ds) == 0.0
+
+
+def test_in_sync_distance_is_zero_after_loads(emu, ingame):
+    """Search-style evaluation (load the parent state, step one poll) reproduces
+    the recorded features exactly, whatever the process rendered before."""
+    from pym64 import Input
+    from pym64.sm64 import SM64
+    from tasx.groundtruth import record
+    from tasx.observe import Scorer
+
+    inputs = [Input(y=127)] * 6 + [Input("B")] + [Input(x=-100, y=20)] * 5
+    gt = record(emu, ingame, inputs)
+    sc = Scorer("pixel", {int(v): gt["pix"][i] for i, v in enumerate(gt["vi"])})
+    g = SM64(emu)
+    emu.load_state(ingame)
+    states = [ingame]
+    for inp in inputs:
+        emu.set_input(inp)
+        emu.advance_poll()
+        states.append(emu.save_state())
+    for i in reversed(range(len(inputs))):     # unrelated frame rendered in between
+        emu.load_state(states[i])
+        emu.set_input(inputs[i])
+        emu.advance_poll()
+        assert sc.distance(emu, g) == 0.0

@@ -1,0 +1,126 @@
+"""Video time <-> VI mapping (PLAN.md 2.2) and the search targets built from it.
+
+``vi(frame k) = vi0 + round((t_k - t0) * rate)`` with ``t_k`` the frame's
+presentation timestamp and ``rate`` = 60 VI/s. At 30 fps the parity of the
+mapped VIs is the capture phase; it is found together with ``vi0``.
+
+SM64 renders in the VI interval of the poll, so the emulator image at the
+poll's VI ``v`` stays on screen at ``v + 1``. The search reads the frame at
+``v``; when the video has no frame mapped to ``v`` (30 fps, other phase) the
+frame mapped to ``v + 1`` shows the same picture and stands in for it.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+import numpy as np
+
+from ..observe import pixel_distance
+
+
+@dataclass
+class TimeMap:
+    vi0: int            # VI shown by the frame with pts t0
+    t0: float
+    rate: float = 60.0
+
+    def vis(self, pts: np.ndarray) -> np.ndarray:
+        return self.vi0 + np.round((np.asarray(pts) - self.t0) * self.rate).astype(np.int64)
+
+
+def frame_vis_rel(pts: np.ndarray, rate: float = 60.0) -> np.ndarray:
+    """VI of each frame relative to the first one."""
+    pts = np.asarray(pts, dtype=np.float64)
+    return np.round((pts - pts[0]) * rate).astype(np.int64)
+
+
+def video_targets(tm: TimeMap, pts: np.ndarray, feats: np.ndarray, vi_min: Optional[int] = None,
+                  vi_max: Optional[int] = None, dup: Optional[np.ndarray] = None) -> dict[int, np.ndarray]:
+    """VI -> target features. A VI with several frames keeps the first
+    non-duplicate one; a missing VI ``v`` takes the frame at ``v + 1``."""
+    vis = tm.vis(pts)
+    direct: dict[int, int] = {}
+    for k, v in enumerate(vis):
+        v = int(v)
+        if (vi_min is not None and v < vi_min - 1) or (vi_max is not None and v > vi_max + 1):
+            continue
+        cur = direct.get(v)
+        if cur is None or (dup is not None and dup[cur] and not dup[k]):
+            direct[v] = k
+    idx = dict(direct)
+    for v, k in direct.items():
+        if v - 1 not in direct:
+            idx[v - 1] = k
+    return {v: feats[k] for v, k in idx.items()
+            if (vi_min is None or v >= vi_min) and (vi_max is None or v <= vi_max)}
+
+
+def video_frame_for_vi(tm: TimeMap, pts: np.ndarray) -> dict[int, int]:
+    """VI -> video frame index, same rule as :func:`video_targets`."""
+    vis = tm.vis(pts)
+    direct: dict[int, int] = {}
+    for k, v in enumerate(vis):
+        direct.setdefault(int(v), k)
+    idx = dict(direct)
+    for v, k in direct.items():
+        if v - 1 not in direct:
+            idx[v - 1] = k
+    return idx
+
+
+def _coarse(feats: np.ndarray) -> np.ndarray:
+    """(N, 2, 60, 80) -> (N, 300): gray channel pooled to 20x15."""
+    g = feats[:, 0]
+    return g.reshape(len(g), 15, 4, 20, 4).mean(axis=(2, 4)).reshape(len(g), -1)
+
+
+def offset_costs(rel: np.ndarray, vfeats: np.ndarray, ref: dict[int, np.ndarray],
+                 candidates: Optional[np.ndarray] = None, min_overlap: Optional[int] = None,
+                 decay: Optional[float] = None) -> list[tuple[float, int, int]]:
+    """Score every ``vi0`` (VI of video frame 0) against emulator reference
+    frames ``ref`` (VI -> features). Returns ``[(cost, vi0, overlap)]`` sorted
+    by cost. The cost is the (weighted) mean coarse squared difference over
+    the video frames that land on a reference VI. ``decay`` (in VIs) weights
+    early reference VIs more (the savestate-start reference is only exact for
+    its first frames)."""
+    rv = np.array(sorted(ref))
+    r0, r1 = int(rv[0]), int(rv[-1])
+    lut = np.full(r1 - r0 + 1, -1, np.int64)
+    lut[rv - r0] = np.arange(len(rv))
+    R = _coarse(np.stack([ref[int(v)] for v in rv]))
+    V = _coarse(vfeats)
+    if candidates is None:
+        candidates = np.arange(r0 - int(rel[-1]), r1 + 1)
+    span = int(np.searchsorted(rel, rel[0] + (r1 - r0), side="right"))
+    if min_overlap is None:
+        # frames the video could put into the reference window (fps-aware)
+        min_overlap = max(2, min(span, len(rv)) // 2)
+    out = []
+    for c in candidates:
+        j = c + rel - r0
+        ok = (j >= 0) & (j < len(lut))
+        ks = np.nonzero(ok)[0]
+        if len(ks) < min_overlap:
+            continue
+        ri = lut[j[ks]]
+        m = ri >= 0
+        ks, ri = ks[m], ri[m]
+        if len(ks) < min_overlap:
+            continue
+        d = ((V[ks] - R[ri]) ** 2).mean(axis=1)
+        if decay:
+            w = np.exp(-(rv[ri] - r0) / decay)
+            cost = float((d * w).sum() / w.sum())
+        else:
+            cost = float(d.mean())
+        out.append((cost, int(c), int(len(ks))))
+    out.sort()
+    return out
+
+
+def full_cost(tm: TimeMap, pts: np.ndarray, vfeats: np.ndarray, ref: dict[int, np.ndarray]) -> tuple[float, int]:
+    """Mean full pixel distance between reference VIs and the video frames mapped there."""
+    idx = video_frame_for_vi(tm, pts)
+    ds = [pixel_distance(vfeats[idx[v]], f) for v, f in ref.items() if v in idx]
+    return (float(np.mean(ds)) if ds else float("inf")), len(ds)

@@ -1,0 +1,414 @@
+"""Per-video calibration (PLAN.md 3.1, 2.2-2.3): crop/scale, colour, ``vi0`` and phase.
+
+Flow (:func:`calibrate`):
+
+1. **Crop.** The SM64 viewport (640x448 inside the 640x480 frame, black
+   letterbox above and below) is found in the video as the bounding box of
+   pixels that are lit in a good share of ~48 sampled frames. The box gives a
+   first :class:`Geometry` (scale + offset, non-square pixels allowed).
+2. **Thumbnails.** Every frame is cropped and area-resampled to 80x60 RGB (cached).
+3. **Reference.** The emulator renders the frames the video should start with:
+   * ``mode="state"`` (the PoC): from the start savestate with neutral input
+     for 24 VIs. Only the first frames are input-independent, so the early
+     VIs weigh more.
+   * ``mode="power-on"``: from power-on with neutral input for 640 VIs (boot
+     logo and intro, which take no input).
+4. **Time offset.** Every ``vi0`` is scored against the reference on coarse
+   20x15 features (:func:`tasx.align.timemap.offset_costs`). In ``state`` mode
+   the best few offsets are then re-scored by a small greedy input fit
+   (neutral, A/B/Z, 16 stick directions) over the first polls: the true
+   offset fits almost exactly, a wrong one doesn't.
+5. **Geometry refinement.** ECC (``cv2.findTransformECC``, affine) between the
+   emulator frame and the synced full-resolution video frame.
+6. **Colour.** Per-channel gain/offset fitted on the synced 80x60 pairs
+   (robust least squares).
+
+The result is saved as JSON (``calibration.json``).
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+import numpy as np
+
+from pym64 import Input, SaveState
+from pym64.sm64 import SM64
+
+from ..observe import (EMU_H, EMU_W, Scorer, downscale, features_from_small, frame_features,
+                       pixel_distance, warm_up_renderer)
+from ..sm64.stick import stick_table
+from ..video.features import (ColorModel, Geometry, _cv2, duplicates, features,
+                              load_thumbnails)
+from ..video.reader import iter_frames, probe
+from .timemap import (TimeMap, frame_vis_rel, full_cost, offset_costs, video_frame_for_vi,
+                      video_targets)
+
+# the SM64 viewport inside the 640x480 emulator frame: x0, y0, x1, y1 (exclusive)
+EMU_VIEW = (0, 16, 639, 464)
+
+
+@dataclass
+class Calibration:
+    video: str
+    width: int
+    height: int
+    frames: int
+    fps: float                      # measured from the timestamps
+    geometry: Geometry
+    color: ColorModel
+    vi0: int                        # VI of video frame 0
+    t0: float                       # pts of video frame 0
+    rate: float = 60.0
+    mode: str = "state"
+    phase: Optional[int] = None     # parity of the frames' VIs (30 fps videos)
+    align_cost: float = 0.0         # mean pixel distance at the chosen offset
+    align_margin: float = 0.0       # cost of the best non-equivalent offset / best cost
+    ecc: Optional[float] = None     # ECC correlation of the geometry refinement
+    duplicates: int = 0
+    bbox: list = field(default_factory=list)
+    notes: list = field(default_factory=list)
+
+    def timemap(self) -> TimeMap:
+        return TimeMap(self.vi0, self.t0, self.rate)
+
+    def save(self, path: "str | Path") -> None:
+        Path(path).write_text(json.dumps(asdict(self), indent=1))
+
+    @classmethod
+    def load(cls, path: "str | Path") -> "Calibration":
+        d = json.loads(Path(path).read_text())
+        d["geometry"] = Geometry(**d["geometry"])
+        d["color"] = ColorModel(**d["color"])
+        return cls(**d)
+
+
+# ---------------------------------------------------------------------------
+# geometry
+
+
+def detect_bbox(frames: list[np.ndarray], thr: float = 24.0) -> tuple[float, float, float, float]:
+    """Bounding box (x0, y0, x1, y1) of the active picture, in pixel-edge
+    coordinates with sub-pixel precision.
+
+    Coarse: pixels brighter than ``thr`` in >= 10 % of the frames, rows/columns
+    with >= 30 % such pixels. Fine: each edge is placed where the mean
+    row/column brightness crosses half of the level just inside it, which is
+    robust to the ringing and blur of scaled video."""
+    lum = np.stack([f.astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32) for f in frames])
+    act = (lum > thr).mean(axis=0) >= 0.1
+    rows = np.nonzero(act.mean(axis=1) >= 0.3)[0]
+    cols = np.nonzero(act.mean(axis=0) >= 0.3)[0]
+    h, w = act.shape
+    if len(rows) == 0 or len(cols) == 0:
+        return 0.0, 0.0, float(w), float(h)
+    r0, r1, c0, c1 = int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
+    mean = lum.mean(axis=0)
+    prow = mean[:, c0:c1].mean(axis=1)
+    pcol = mean[r0:r1].mean(axis=0)
+    box = (_edge(pcol, c0, +1), _edge(prow, r0, +1), _edge(pcol, c1, -1), _edge(prow, r1, -1))
+    # sharp (unscaled) edges come out within a few 1/100 px of an integer
+    return tuple(float(round(v)) if abs(v - round(v)) < 0.1 else v for v in box)
+
+
+def _edge(p: np.ndarray, e: int, direction: int, inner: int = 6, reach: int = 4) -> float:
+    """Sub-pixel position of the dark->content edge near the coarse edge ``e``
+    (``direction`` +1: content after ``e``, -1: content before ``e``)."""
+    n = len(p)
+    if direction > 0:
+        lvl = p[min(n - 1, e + 2):min(n, e + 2 + inner)]
+    else:
+        lvl = p[max(0, e - 2 - inner):max(0, e - 2)]
+    if len(lvl) == 0:
+        return float(e)
+    half = 0.5 * float(np.median(lvl))
+    # linear interpolation between pixel centres i + 0.5 and i + 1.5; a sharp
+    # step at boundary B gives exactly B. Walk inward from the dark side.
+    lo, hi = max(0, e - reach), min(n - 1, e + reach)
+    idx = range(lo, hi) if direction > 0 else range(hi - 1, lo - 1, -1)
+    for i in idx:
+        a, b = float(p[i]), float(p[i + 1])
+        if min(a, b) < half <= max(a, b) and a != b:
+            return i + 0.5 + (half - a) / (b - a)
+    return float(e)
+
+
+def geometry_from_bbox(bbox, view=EMU_VIEW) -> Geometry:
+    """Map the emulator viewport ``view`` onto the video box ``bbox``."""
+    x0, y0, x1, y1 = bbox
+    ex0, ey0, ex1, ey1 = view
+    sx = (x1 - x0) / (ex1 - ex0)
+    sy = (y1 - y0) / (ey1 - ey0)
+    return Geometry(x0 - ex0 * sx, y0 - ey0 * sy, EMU_W * sx, EMU_H * sy)
+
+
+def refine_geometry_ecc(video_frame: np.ndarray, emu_frame: np.ndarray, geom: Geometry,
+                        view=EMU_VIEW) -> tuple[Geometry, float]:
+    """Affine ECC between the emulator frame (template) and the video frame.
+    Returns the refined geometry and the correlation (``-1`` on failure)."""
+    cv2 = _cv2()
+    H, W = video_frame.shape[:2]
+    f = max(1.0, geom.w / EMU_W)            # bring the video near emulator scale first
+    ws, hs = max(1, round(W / f)), max(1, round(H / f))
+    fx, fy = W / ws, H / hs
+    vid = cv2.resize(video_frame, (ws, hs), interpolation=cv2.INTER_AREA)
+    gray = lambda im: cv2.cvtColor(np.ascontiguousarray(im), cv2.COLOR_RGB2GRAY).astype(np.float32)
+    tmpl, inp = gray(emu_frame), gray(vid)
+    warp = np.array([[geom.w / EMU_W / fx, 0, geom.x / fx],
+                     [0, geom.h / EMU_H / fy, geom.y / fy]], np.float32)
+    # the mask is on the *input* image: the viewport under the initial warp, shrunk a little
+    mask = np.zeros(inp.shape, np.uint8)
+    x0, x1 = (warp[0, 0] * np.array(view[0::2]) + warp[0, 2]).tolist()
+    y0, y1 = (warp[1, 1] * np.array(view[1::2]) + warp[1, 2]).tolist()
+    mask[max(0, int(y0) + 3):max(0, int(y1) - 3), max(0, int(x0) + 3):max(0, int(x1) - 3)] = 1
+    crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 200, 1e-6)
+    try:
+        cc, warp = cv2.findTransformECC(tmpl, inp, warp, cv2.MOTION_AFFINE, crit, mask, 5)
+    except cv2.error:
+        return geom, -1.0
+    g = Geometry(float(warp[0, 2] * fx), float(warp[1, 2] * fy),
+                 float(warp[0, 0] * EMU_W * fx), float(warp[1, 1] * EMU_H * fy))
+    return g, float(cc)
+
+
+# ---------------------------------------------------------------------------
+# colour
+
+
+def fit_color(vsmall: np.ndarray, esmall: np.ndarray) -> ColorModel:
+    """Per-channel robust least squares ``emu ~ gain * video + offset`` on the viewport."""
+    v = vsmall[:, 2:58].reshape(-1, 3).astype(np.float64)
+    e = esmall[:, 2:58].reshape(-1, 3).astype(np.float64)
+    gain, off = [], []
+    for c in range(3):
+        x, y = v[:, c], e[:, c]
+        keep = np.ones(len(x), bool)
+        for _ in range(3):
+            A = np.stack([x[keep], np.ones(keep.sum())], 1)
+            (a, b), *_ = np.linalg.lstsq(A, y[keep], rcond=None)
+            r = np.abs(y - (a * x + b))
+            keep = r <= max(3.0 * np.median(r[keep]) * 1.4826, 2.0)
+        gain.append(float(a))
+        off.append(float(b))
+    return ColorModel(gain, off)
+
+
+# ---------------------------------------------------------------------------
+# emulator reference frames
+
+
+def rollout_state(emu, start: SaveState, n_vis: int) -> dict[int, np.ndarray]:
+    """VI -> frame, from ``start`` with neutral input (skips the stale first VI)."""
+    warm_up_renderer(emu, start)
+    emu.clear_queue()
+    emu.set_input(Input())
+    out = {}
+    for _ in range(n_vis):
+        emu.advance_vi(1)
+        if emu.frames_since_load > 0:
+            out[emu.vi_count] = emu.get_frame()
+    return out
+
+
+def rollout_power_on(emu, n_vis: int) -> dict[int, np.ndarray]:
+    """VI -> frame from power-on with neutral input (black before the first render)."""
+    emu.reset()
+    emu.clear_queue()
+    emu.set_input(Input())
+    out, black = {}, None
+    for _ in range(n_vis):
+        emu.advance_vi(1)
+        if emu.frames_since_load == 0:
+            if black is None:
+                black = np.zeros_like(emu.get_frame(allow_stale=True))
+            out[emu.vi_count] = black
+        else:
+            out[emu.vi_count] = emu.get_frame()
+    return out
+
+
+def greedy_fit(emu, start: SaveState, targets: dict[int, np.ndarray], polls: int = 8,
+               yaws: int = 16) -> tuple[float, dict[int, np.ndarray]]:
+    """Fit the first ``polls`` inputs greedily (one poll at a time, small candidate
+    set) against ``targets``. Returns (mean best distance, VI -> emulator frame
+    of the fitted path). ``inf`` if the targets don't cover the polls."""
+    g = SM64(emu)
+    warm_up_renderer(emu, start)
+    T = stick_table(emu.rdram)
+    sc = Scorer("pixel", targets)
+    state, ds, frames = start, [], {}
+    for _ in range(polls):
+        emu.load_state(state)
+        cam = g.camera_yaw
+        cands = [Input(), Input("A"), Input("B"), Input("Z")]
+        if cam is not None:
+            for i in range(yaws):
+                x, y = T.raw_for_world((i * 0x10000 // yaws) & 0xFFFF, cam)
+                cands += [Input("", x, y), Input("A", x, y)]
+        best, best_d = None, np.inf
+        for c in cands:
+            emu.load_state(state)
+            emu.set_input(c)
+            emu.advance_poll()
+            d = sc.distance(emu, g)
+            if d is None:
+                return float("inf"), frames
+            if d < best_d:
+                best, best_d = c, d
+        emu.load_state(state)
+        emu.set_input(best)
+        emu.advance_poll()
+        frames[emu.vi_count] = emu.get_frame()
+        state = emu.save_state()
+        ds.append(best_d)
+    return float(np.mean(ds)), frames
+
+
+# ---------------------------------------------------------------------------
+
+
+def _decode_frames(video, indices: set[int]) -> dict[int, np.ndarray]:
+    return {i: fr for i, _, fr in iter_frames(video, only=set(indices))}
+
+
+def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode: str = "state", *,
+              geometry: Optional[Geometry] = None, cache_dir=None, ref_vis: Optional[int] = None,
+              top_k: int = 6, ecc: bool = True, log: Callable[[str], None] = print) -> Calibration:
+    video = Path(video)
+    info = probe(video)
+    notes: list[str] = []
+
+    # 1. crop / scale from the active-picture bounding box
+    n_est = info.frames or int(info.duration * (info.fps or 60)) or 600
+    sample = [fr for _, _, fr in iter_frames(video, every=max(1, n_est // 48))]
+    bbox = detect_bbox(sample)
+    geom = geometry or geometry_from_bbox(bbox)
+    log(f"video {info.width}x{info.height} {info.codec}, ~{n_est} frames; active box {bbox} -> "
+        f"emulator frame at x={geom.x:.1f} y={geom.y:.1f} w={geom.w:.1f} h={geom.h:.1f}")
+
+    # 2. thumbnails
+    pts, small = load_thumbnails(video, geom, cache_dir)
+    feats = features(small)
+    rel = frame_vis_rel(pts)
+    fps = float((len(pts) - 1) / (pts[-1] - pts[0])) if len(pts) > 1 and pts[-1] > pts[0] else 0.0
+
+    # 3. reference
+    if mode == "state":
+        if start is None:
+            raise ValueError("mode 'state' needs the start savestate")
+        ref_frames = rollout_state(emu, start, ref_vis or 24)
+        decay = 6.0
+    elif mode == "power-on":
+        # the intro takes no input until the title screen (~VI 660; the PoC movie
+        # presses START at VI 662), so 640 VIs are input-independent
+        ref_frames = rollout_power_on(emu, ref_vis or 640)
+        decay = None
+    else:
+        raise ValueError(mode)
+    ref = {v: frame_features(f) for v, f in ref_frames.items()}
+
+    # 4. time offset
+    costs = offset_costs(rel, feats, ref, decay=decay)
+    if not costs:
+        raise RuntimeError("video does not overlap the reference window")
+    top = []
+    for c in costs:                       # distinct candidates (a 30 fps neighbour is equivalent)
+        if all(abs(c[1] - t[1]) > 0 for t in top):
+            top.append(c)
+        if len(top) >= top_k:
+            break
+    log("coarse offsets (cost, vi0, overlap): " + ", ".join(f"({c:.4f}, {v}, {n})" for c, v, n in top))
+    if mode == "state":
+        scored = []
+        for _, vi0, _ in top:
+            tm = TimeMap(vi0, float(pts[0]))
+            tg = video_targets(tm, pts, feats, vi_min=start.vi_count)
+            d, fr = greedy_fit(emu, start, tg)
+            scored.append((d, vi0, fr))
+            log(f"  vi0 {vi0}: greedy fit distance {d:.4f}")
+        scored.sort(key=lambda t: t[0])
+        best_cost, vi0, synced = scored[0]
+        others = [s[0] for s in scored[1:] if abs(s[1] - vi0) >= 2]
+    else:
+        scored = []
+        for _, v0, _ in top:
+            c, n = full_cost(TimeMap(v0, float(pts[0])), pts, feats, ref)
+            scored.append((c, v0))
+        scored.sort()
+        best_cost, vi0 = scored[0]
+        others = [s[0] for s in scored[1:] if abs(s[1] - vi0) >= 2]
+        synced = ref_frames
+    margin = (min(others) / max(best_cost, 1e-3)) if others else float("inf")
+    tm = TimeMap(vi0, float(pts[0]))
+    log(f"vi0 = {vi0} (video frame 0), cost {best_cost:.4f}, next non-equivalent offset x{margin:.1f}")
+
+    # 5. geometry refinement (ECC) on the synced frames with the most texture
+    vmap = video_frame_for_vi(tm, pts)
+    pairs = [(v, vmap[v]) for v in synced if v in vmap and synced[v].std() > 20]
+    ecc_cc = None
+    if ecc and pairs and geometry is None:
+        pairs = sorted(pairs, key=lambda p: -float(synced[p[0]].std()))[:3]
+        vids = _decode_frames(video, {k for _, k in pairs})
+        res = [refine_geometry_ecc(vids[k], synced[v], geom) for v, k in pairs]
+        good = [(g, cc) for g, cc in res if cc > 0.8]
+        if good:
+            med = Geometry(*np.median([[g.x, g.y, g.w, g.h] for g, _ in good], axis=0).tolist())
+            ecc_cc = float(np.median([cc for _, cc in good]))
+            # accept small corrections only (the box is already close)
+            dx = max(abs(med.x - geom.x), abs(med.y - geom.y), abs(med.w - geom.w), abs(med.h - geom.h))
+            # the synced emulator frames can be approximate (state mode), so ECC
+            # must also lower the feature distance on those frames
+            def dist(gm):
+                return float(np.mean([pixel_distance(features_from_small(gm.to_emu(vids[k])),
+                                                     frame_features(synced[v])) for v, k in pairs]))
+            d_box, d_ecc = dist(geom), dist(med)
+            if dx > 0.05 * geom.w or d_ecc >= d_box:
+                notes.append(f"ECC geometry (x={med.x:.1f} y={med.y:.1f} w={med.w:.1f} h={med.h:.1f}, "
+                             f"cc {ecc_cc:.3f}) not better than the box ({d_ecc:.4f} vs {d_box:.4f}), not used")
+            else:
+                old = geom
+                geom = med
+                log(f"ECC (cc {ecc_cc:.3f}): x={geom.x:.1f} y={geom.y:.1f} w={geom.w:.1f} h={geom.h:.1f}")
+                if geom != old:
+                    pts, small = load_thumbnails(video, geom, cache_dir)
+                    feats = features(small)
+        else:
+            notes.append("ECC did not converge: " + ", ".join(f"{cc:.3f}" for _, cc in res))
+
+    # 6. colour
+    vmap = video_frame_for_vi(tm, pts)
+    cpairs = [(v, vmap[v]) for v in synced if v in vmap]
+    color = ColorModel()
+    if cpairs:
+        efeat = {v: frame_features(synced[v]) for v, _ in cpairs}
+        before = float(np.mean([pixel_distance(feats[k], efeat[v]) for v, k in cpairs]))
+        vs = np.stack([small[k] for _, k in cpairs])
+        es = np.stack([downscale(synced[v]) for v, _ in cpairs])
+        fitted = fit_color(vs, es)
+        f2 = features(small, fitted)
+        after = float(np.mean([pixel_distance(f2[k], efeat[v]) for v, k in cpairs]))
+        # the synced emulator frames are only approximately right in state mode
+        # (greedy fit), so keep identity unless the fit clearly helps
+        if after < 0.8 * before:
+            color, feats, best_cost = fitted, f2, after
+        else:
+            best_cost = before
+        log(f"colour fit gain {np.round(fitted.gain, 3).tolist()} offset {np.round(fitted.offset, 2).tolist()}: "
+            f"synced distance {before:.4f} -> {after:.4f} ({'kept' if color is fitted else 'identity kept'})")
+    for n in notes:
+        log("note: " + n)
+    dup = duplicates(small)
+    phase = int(vi0 % 2) if fps < 45 else None
+    return Calibration(str(video), info.width, info.height, len(pts), round(fps, 3), geom, color,
+                       int(vi0), float(pts[0]), 60.0, mode, phase, float(best_cost), float(margin),
+                       ecc_cc, int(dup.sum()), list(bbox), notes)
+
+
+def targets_from_video(video: "str | Path", cal: Calibration, vi_min=None, vi_max=None,
+                       cache_dir=None) -> dict[int, np.ndarray]:
+    """Search targets (VI -> features) of a calibrated video."""
+    pts, small = load_thumbnails(video, cal.geometry, cache_dir)
+    feats = features(small, cal.color)
+    return video_targets(cal.timemap(), pts, feats, vi_min, vi_max, duplicates(small))

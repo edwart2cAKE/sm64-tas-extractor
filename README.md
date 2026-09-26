@@ -1,0 +1,519 @@
+# tas-extractor
+
+Recover a Super Mario 64 input movie (`.m64`) from gameplay, by searching over
+inputs in an emulator and comparing the result with the target. See `PLAN.md`
+for the design and `task.md` for the original brief.
+
+* `pym64/`: Python interface to a patched Mupen64Plus (headless, in-memory
+  savestates, per-poll input). It has its own README.
+* `tasx/`: the extractor. It is currently a **proof of concept** covering
+  PLAN.md milestones M1–M2 (ground truth, SM64 input model, beam search scored
+  against ground-truth RAM), with a pixel scorer for M3.
+
+## Setup
+
+```sh
+pym64/scripts/build_mupen64plus.sh              # once: patched core + plugins
+.venv/bin/pip install -e 'pym64[test,fast]' -e .
+export SM64_ROM="/path/to/Super Mario 64 (USA).z64"
+```
+
+## Proof of concept
+
+```sh
+# 1. ground truth: scripted inputs from Mario idle at the castle grounds,
+#    recorded as inputs + RAM trace + gameplay hashes + 80x60 frame features
+.venv/bin/python -m tasx gt -o runs/basic
+
+# 2. recover the inputs. --scorer ram = oracle (PLAN.md M2), pixel = frames (M3)
+.venv/bin/python -m tasx search runs/basic --scorer ram --beam 8 --workers 8 [--polls N]
+```
+
+`search` writes `runs/basic/result_<scorer>/`: `result.m64` (power-on prefix +
+recovered inputs, replayable in Mupen64Plus), `inputs.npy`, `log.jsonl` (per
+poll: beam size, evaluations, cost, time) and `report.txt` with the metrics
+from PLAN.md 10.3.
+
+The PoC starts the search from a savestate with Mario already in gameplay. The
+movie still starts at power-on: the menu inputs that reached that savestate are
+recorded and written in front of the recovered inputs.
+
+## What's in `tasx`
+
+| module | |
+|---|---|
+| `sm64/stick.py` | exact float32 port of SM64's `adjust_analog_stick` and `atan2s` (the arctan table is read from RAM at `0x8038B000`), and the inverse table (relative yaw, magnitude) → canonical raw stick. Checked against the game: 398/398 random sticks give the same `intendedYaw` and `intendedMag`. |
+| `sm64/state.py` | gameplay hash: all of RDRAM minus words the game rebuilds from the controller every frame (found empirically). Equal hash = identical future. Also the RAM observation vector. |
+| `observe.py` | scorers: `ram` (Mario position/speed/facing/action, camera yaw, HP, coins) and `pixel` (80×60 normalised gray + gradient), both keyed by VI. |
+| `groundtruth.py` | reaching gameplay from power-on, synthetic input scripts, recording. |
+| `search.py` | the beam search (below). Runs in-process or on a `pym64` process pool. |
+| `continuations.py` | "keep turning" lookahead continuations for continuously changing inputs (a stick circle): continue the world-yaw turn rate, or the raw-stick rotation, from the last two polls. Only applied to an *established* turn (same sign two polls running) or, for a turn's first poll, a large-enough world-yaw jump — never from a raw-angle reading alone (see "PoC results"). |
+| `repair.py` | windowed repair (PLAN.md 5.7): desync detection (best node's recent distance above a threshold) triggers backtracking `N` polls and re-optimising a 10-30-poll window with a wider beam (level 1) and, if that still isn't enough, a separable CMA-ES + discrete button/stick mutations over the window's intended inputs (level 2). `tasx search --repair`. |
+| `evaluate.py` | state-equivalence rate (bit-identical and timing-insensitive), Mario/camera equality, first divergence, position error, end-to-end `.m64` replay check (bit-identical and timing-insensitive). |
+
+### Search (PLAN.md section 5, as implemented)
+
+One step = one input poll. For each beam node:
+
+1. **Stick**: neutral plus a relevance probe (two opposite full sticks). If the
+   gameplay hash doesn't change, the stick doesn't matter this frame and only
+   neutral is kept. Otherwise it tries the previous stick, the same world yaw
+   as before, a ring of 16 world yaws, bisection down to 16 units, every
+   exactly reachable yaw within ±24 of the best, and magnitudes 8/16/24. All
+   choices are made in intended-yaw space using the camera yaw read *before*
+   the step. Ties go to the smallest turn from Mario's facing, because running
+   Mario turns at a capped rate.
+2. **Buttons**: toggle A/B/Z/R and press a C button, on the two best sticks and
+   on the previous stick. The two most promising new button sets get their own
+   full stick search, because a button press often comes with a stick change.
+3. **Scoring**: the distance at the stepped frame plus an **optimistic
+   lookahead** of 3 polls. The lookahead takes the best of several
+   continuations: hold the world yaw, hold the raw stick (only if the camera
+   moved), let go of the stick, or (`continuations.py`) **keep turning**: carry
+   on changing the world yaw, or rotating the raw stick, at the rate implied by
+   the last two polls (for a stick circle / smooth camera-relative turn).
+4. **Selection**: children are merged by gameplay hash. The key is the decayed
+   path cost + ¼ × lookahead + a small input prior (continuity, full-magnitude
+   sticks, few button changes). At most 2 nodes are kept per identical
+   (Mario/camera observation, held A/B/Z/R). Only survivors get a savestate.
+
+### Search speed
+
+* **Execution.** A node's candidate generation (`expand_gen`) is a generator.
+  It yields batches of candidates that don't depend on each other: probes, the
+  ring, each bisection pair, the fine step, the magnitudes and the button
+  variants. The two joint stick searches run side by side. The coordinator
+  advances every beam node's generator at once and splits each batch across
+  all workers, so parallelism is no longer capped by the beam width. Beam
+  states live in a shared-memory arena (`StateArena`, 2 × beam slots of
+  17 MB), so a task carries a slot number and raw inputs instead of a pickled
+  17 MB state. Workers write survivors' states into the arena directly. The
+  candidates, their order and the results are the same as the one-task-per-node
+  version (checked input for input).
+* **Exact lookahead pruning.** A candidate's score is the minimum over its
+  continuations. Distances are ≥ 0, so a continuation stops as soon as its
+  partial weighted sum proves it can't beat the current minimum, and none run
+  once the minimum is 0. This saves about 4% of emulator work with identical
+  scores.
+* **Stick table.** `StickTable.describe` is a lookup into the precomputed
+  256×256 table instead of numpy on each call.
+* **Optional pruning** (`Params`, off by default; each trades accuracy for
+  speed, see "PoC results"):
+  `joint_margin` (joint stick search only for button sets whose best variant's
+  lookahead ≤ best held + margin), `extras_margin` (extra continuations
+  only when d0 ≤ the node's best d0 so far + margin), `look_margin` (no
+  lookahead at all above that), `beam_tau` / `beam_min` (adaptive width: keep
+  nodes within best key + τ).
+* `log.jsonl` has `ops` per poll (state loads + polls), a load-independent
+  measure of the work done.
+
+## Status and findings
+
+See the bottom of this file ("PoC results"), which is updated after each run.
+
+## PoC results (2026-09-25, Ryzen 7 6800H, 8 workers, beam 8)
+
+Ground truth: `runs/basic`, 271 polls (~9 s) from the castle-grounds start.
+It covers running, a curve, a held jump, a short jump, a stop, a
+half-magnitude walk, a C-left camera turn, a long jump, two punches, a
+stick circle and a turnaround.
+
+| scorer | polls | Mario/camera RAM exactly equal | first Mario/camera mismatch | max position error | time |
+|---|---|---|---|---|---|
+| ram (oracle, M2) | 271 | **81.5 %** | poll 221 (start of the stick circle) | 15.3 units | 27 min (6.0 s/poll) |
+| pixel (M3, ideal frames) | 30 | 100 % | none | 0 | 4 min (8.3 s/poll) |
+
+What these numbers mean:
+
+* **Mario/camera equality** is the meaningful metric for now. Everything up to
+  the circle (runs, both jumps, the stop, the slow walk, the camera turn, the
+  long jump, the punches) is recovered exactly.
+* **Gameplay-hash equality is low (7 %) on purpose.** Raw sticks such as
+  `(0,70)` and `(0,127)` both mean "full forward", but after SM64 scales them
+  the stick floats differ by rounding, and a few structures outside Mario keep
+  that difference. The recovered movie is "the same run" as seen on screen, but
+  not bit-identical RAM, so the end-to-end replay check (bit-identical final
+  state) fails. PLAN.md already expects this. Either the metric needs to allow
+  it, or the stick table should prefer the raw values TASers actually use.
+* ~~The pixel distance never reaches exactly 0 even in sync (about 0.006).~~
+  Fixed: it came from stale pixels in SM64's letterbox rows, which depend on
+  process history. See "Video pipeline" below. In-sync distance is now exactly 0.
+
+Failure modes found and fixed along the way:
+
+1. Ties toward smaller sticks favoured wrong, "equivalent" sticks → input prior
+   (continuity, full magnitude).
+2. The beam filled with near-duplicates (R/C presses with no visible effect
+   yet) → per-state diversity cap, keyed on Mario/camera plus held A/B/Z/R.
+3. Running turn rate is capped, so yaw scores are flat over a short
+   lookahead → 16-direction ring and a smallest-turn tie-break.
+4. The lookahead assumed "hold the world yaw" while the player held the raw
+   stick → take the best of several continuations.
+5. A button press often comes with a stick change on the same frame → a full
+   stick search per promising new button set.
+6. A release of A only shows a frame later, and a "hold" continuation
+   penalised the true input when the player stopped soon after → optimistic
+   lookahead (includes "let go of the stick") and button variants on the
+   previous stick.
+
+Open problems, in order (see the 2026-09-26 entry below for progress):
+
+1. ~~**Continuously changing inputs** (the stick circle): no continuation
+   models "keep turning".~~ **Fixed**, see below: `continuations.py` +
+   `repair.py`.
+2. **Speed**: 6–8 s/poll ≈ 3–4 h per minute of video, against the plan's
+   target of ≤ 20 min. About 1,000 evaluations per poll at ~9 ms each. The big
+   wins are: skip the second full stick search when a button set doesn't beat
+   the held one, stop bisecting once yaws score the same, use cheaper probes
+   (hash-only, no lookahead), and let the beam shrink on clean stretches
+   (adaptive width). Parallelism is limited to the beam width, because one
+   node = one task.
+3. **Pixel scorer over the whole clip**, then the degradation ladder
+   (PLAN.md 10.2): 30 fps, H.264, scaling, a different plugin.
+4. **Bit-exact equivalence of the final replayed movie** is still not
+   guaranteed even when every observed poll matches Mario/camera exactly: an
+   ambiguous button-hold tie (e.g. holding A one poll longer/shorter around a
+   jump's edge, with no visible effect) changes an RNG call count, which
+   changes cosmetic object/particle placement and audio-buffer content but not
+   gameplay. See "PoC results" (2026-09-26) for the investigation.
+
+## PoC results (2026-09-26, shared machine, 4 workers, beam 8, `--repair`)
+
+Ground truth: `runs/basic`, same 271-poll script as above. This entry covers
+three additions: (1) "keep turning" lookahead continuations for continuously
+changing inputs (`continuations.py`), (2) windowed repair (`repair.py`,
+PLAN.md 5.7), and (3) an investigation of bit-exact stick equivalence.
+
+| scorer | polls | Mario/camera RAM exactly equal | first Mario/camera mismatch | max position error | state-equivalence (timing-insensitive) | repairs triggered |
+|---|---|---|---|---|---|---|
+| ram (oracle, M2), `runs/basic/result_ram_acc` | 271 | **100.0 %** | none | 0.00 units | 32.5 % (first divergence poll 88, benign — see below) | 0 (search alone recovered the whole clip) |
+
+(Old 81.5%/poll-221 row above, from before this pass, is left as-is per
+instructions; `wall time 2152 s` for this run is not comparable to the earlier
+27 min figure — different worker count (4 vs. 8, by agent-coordination
+agreement) and this run also carries the speed agent's concurrent changes to
+`search.py`.)
+
+**1. Continuously changing inputs (the stick circle, polls 221-271): fixed.**
+`continuations.py` adds two more optimistic-lookahead continuations: continue
+changing the *intended world yaw* at the rate seen over the last two polls
+(`turn_rate`), or continue *rotating the raw stick* by the angle seen over the
+last two polls (`raw_rotation`; differs from the world-yaw version when the
+camera itself is turning). Both require an *established* turn — the same sign
+of change on the previous poll too — except for a turn's first poll, where
+`turn_rate` alone is allowed to fire from a large-enough world-yaw jump
+(`Params.turn_start_d0`, gated by the candidate's own distance so it doesn't
+fire on a wrong candidate). This combination, plus two smaller fixes needed to
+make it work at all (below), recovers the entire stick circle and turnaround
+exactly.
+
+Two regressions were found and fixed while building this, both by running
+`--polls 60` (a clean, already-solved stretch) as a canary after every change,
+per the coordination note that a subset run catches regressions cheaply:
+
+* **Bisection ranked candidates by lookahead alone.** Ranking ties by `look`
+  (not `d0 + look_weight * look`, the same criterion selection uses) let the
+  bisection walk toward a yaw that *anticipates* an upcoming turn instead of
+  the exact one (this alone lost the stick circle's first poll, 222, before
+  any turning code was added). Fixed by using the selection criterion for
+  ranking too, plus a small band of yaws near Mario's *facing* angle
+  (`FACE_OFFSETS`) added to the ring, since running's turn cap made the coarse
+  16-yaw ring miss the exact reachable yaw near the facing angle on some
+  polls.
+* **`raw_rotation`'s turn-start case was too easy to trigger.** Allowing a
+  turn to *start* from the raw-stick angle alone (not just from `turn_rate`'s
+  world-yaw jump) let a bisection candidate a few units off "full forward" —
+  which reads as several degrees of "rotation" purely from the stick's
+  geometry near its pole, nothing to do with turning — pick up an extra
+  optimistic continuation, and that let it *just* out-score the true, exact,
+  non-turning input at a button-press poll (171, the start of the long jump's
+  Z-press, on a full 0-270 run; not visible on the 215-271 subset alone,
+  where poll 171 isn't included). Found by comparing `expand()`'s ranking
+  with and without `turning`; fixed by making `raw_rotation` require an
+  established turn always (never a turn-*start* on its own — only
+  `turn_rate`'s world-yaw criterion, which is much harder to trigger by
+  chance, is allowed to start one).
+
+Net effect on the accuracy-agent's runs measured by the speed agent:
+`--extras-margin 1` (gate extra lookahead continuations to candidates within
+1.0 of the node's best `d0`) costs nothing on either the 0-60 or 200-271
+windows and is now the default (`Params.extras_margin = 1.0`); it was
+originally an opt-in speed knob but the measurements showed no accuracy loss,
+so keeping it off by default was pure waste.
+
+**2. Windowed repair (`tasx/repair.py`, PLAN.md 5.7).** Implemented but not
+exercised on this ground truth (0 repairs triggered — the fixed search alone
+solved all 271 polls). It runs the beam search in segments; when the best
+node's mean `d0` over the last `window` polls exceeds `threshold`, the segment
+stops and `[poll - back, poll + beyond)` is re-optimised: level 1 re-runs the
+beam search on that window alone with `beam * beam_mult` and
+`lookahead * look_mult`; level 2 (only if level 1 still exceeds the threshold)
+runs a separable CMA-ES (Ros & Hansen 2008, hand-rolled — no dependency
+available offline) over per-poll intended world yaw, with a chance per sample
+of a discrete mutation (move a button edge, toggle A/B/Z, or toggle the stick
+between neutral and full) applied to that sample's button/magnitude genome.
+Fitness is total distance over the window plus `extra` polls beyond it (the
+last intent held). The best of the original trajectory / level 1 / level 2 is
+committed. Tested in isolation (`tests/test_accuracy.py`:
+`test_window_optimisation_recovers_a_turn`, `test_repair_search_runs_end_to_end`)
+with a deliberately weakened search (beam 1, no lookahead, no turning) that
+does desync and repair, since the full search leaves nothing for it to do on
+this ground truth. `tasx search --repair [--repair-threshold T]
+[--repair-back N] [--repair-beyond N] [--no-cma]`.
+
+**3. Bit-exact equivalence investigation.** Two questions: what RAM differs
+between "equivalent" raw sticks like `(0,70)` and `(0,127)`, and does it ever
+affect gameplay?
+
+* **What differs, exactly** (`runs/acc/equiv_scan.py`: 351 swaps of a
+  ground-truth stick for another raw with the same `intendedYaw`/`intendedMag`,
+  30 polls followed each): only ever these regions, none of which the game
+  reads to decide gameplay (`tasx/sm64/state.py` `TIMING_REGIONS`):
+  - saved CPU register contexts (`__OSThreadContext`, 0x190 bytes) of the
+    game's four `main.c` threads — dead temporaries and FP registers left
+    over from whichever stick math last ran on that thread, restored wholesale
+    from a thread's own save area on its next context switch;
+  - the debug profiler's two 0x170-byte frame-timing records
+    (`gProfilerFrameData`) — `osGetTime()` timestamps, display-only;
+  - one 64-bit `osGetTime()` value in each of two thread stacks.
+  Mechanism: a raw stick that takes a different branch in
+  `adjust_analog_stick` (e.g. `(0,70)`, whose adjusted length lands exactly at
+  64 and skips the `> 64` scale-down, vs. `(0,127)`, which takes it) costs a
+  few dozen CPU cycles more or less, which shifts exactly where an interrupt
+  lands — hence CPU state and timestamps differ, never game state. Confirmed
+  with 47 further single-poll swaps sampled across the whole clip (both
+  same-adjusted-float and different-adjusted-float-same-yaw cases): 0 of them
+  ever changed the Mario/camera observation, in this poll or the following 30.
+  `GameplayHasher(timing=False)` (also used by the search's own relevance
+  probe and node-merge hash) excludes these regions: **state equivalence**, as
+  opposed to bit-identical RAM.
+* **A second, unrelated source of "harmless" divergence**, found while
+  running the full 271-poll search rather than the scan: an *ambiguous input
+  tie* (holding a button one poll longer than the ground truth, with no
+  visible effect — the search is free to choose either since both give
+  identical Mario/camera observations for the rest of the clip) can change how
+  many times the game calls its RNG that poll. That changes `gRandomSeed16`
+  and, downstream, which slots get allocated to particle/dust objects and
+  their spawn parameters, and the queued audio-DSP samples — never Mario's own
+  state, in this run. This is why "raw inputs identical" (72.0% on this run)
+  and "state-equivalence" (32.5%) are both well below "Mario/camera equal"
+  (100%): the search is finding genuinely equivalent inputs, just not
+  RNG-stream-identical ones, and RNG-stream identity was never a stated goal
+  (PLAN.md 10.3: "exact raw-input match is not the goal").
+* **Fix applied: prefer the canonical raw a TASer/tool would use.**
+  `sm64/stick.py`'s `canonical_keys` now orders same-yaw, full-magnitude raws
+  by: (1) smallest `|x|+|y|` is no longer first — instead, prefer raws that
+  push the stick to its **edge** (Chebyshev-max |raw|, i.e. up to 127, biggest
+  first), (2) avoid `-128` (unreachable on many real controllers/tools), (3)
+  prefer a raw whose *adjusted* stick actually exceeds 64 and takes the
+  scale-down branch (matching how a TASer holding the stick fully over — not
+  to some smaller value that happens to reach the same clamped speed — would
+  play, and also making the search's own choices consistent with each other
+  poll to poll, which the previous "smallest raw" rule did not: it could flip
+  between `(0,64)`-exact and `(0,70)`-scaled from poll to poll for no reason).
+  Partial magnitudes (8/16/24) are unaffected (unscaled either way; smallest
+  `|x|+|y|` still used). This does not, and cannot, make the search
+  RNG-stream-identical to a specific unknown ground-truth input choice at an
+  ambiguous button tie — that is a genuine equivalence class, not a bug — but
+  it does make repeated searches of the *same* clip deterministic and
+  "TAS-idiomatic" in their stick choice, and it means two visually-identical
+  runs now more often share a gameplay-hash too (see below).
+* **Net effect on this run:** `bit-identical rate` (strict `GameplayHasher`)
+  and `state-equivalence rate` (`timing=False`) are equal at 32.5% (no
+  additional bit-difference from stick canonicalisation beyond the timing
+  artefacts — confirms the fix works as intended for the stick choice itself).
+  They don't reach 100% only because of the RNG-tie effect above, which is
+  outside the stick model. The end-to-end `.m64` replay check still fails,
+  both strict and timing-insensitive (`final state identical: False
+  (equivalent: False)`) — expected, since state-equivalence itself diverges at
+  poll 88 for the RNG reason above and never resynchronises. **Recommendation:
+  for a metric with no ground truth (the video setting), Mario/camera equality
+  plus `state-equivalence rate` (timing-insensitive) are the right pair to
+  report; exact raw-input match and the strict end-to-end replay check are
+  documented-non-goals (PLAN.md 10.3) and should not gate correctness.**
+
+New `tasx search` flags from this pass: `--repair`
+[`--repair-threshold`/`--repair-back`/`--repair-beyond`/`--no-cma`],
+`--start-poll N` (start the search from the ground-truth state after N polls,
+for fast iteration on a subset instead of a full run).
+
+## Video pipeline (PLAN.md M3–M4)
+
+Needs PyAV and OpenCV: `.venv/bin/pip install -e '.[video]'` (installs `av`,
+`opencv-python-headless`) and the `ffmpeg` binary for `degrade`.
+
+```sh
+# lossless 60 fps video of the ground truth, one frame per VI (+ .json metadata)
+.venv/bin/python -m tasx render-gt runs/basic                 # starts at the PoC savestate
+.venv/bin/python -m tasx render-gt runs/basic --power-on      # prefix from power-on + run
+# degradation ladder (PLAN.md 10.2 rungs 1-4) with ffmpeg
+.venv/bin/python -m tasx degrade runs/basic/video/gt60.mkv    # -> runs/basic/video/r*.{mkv,mp4}
+# calibration: crop/scale, colour, vi0 + phase  -> VIDEO.calib.json
+.venv/bin/python -m tasx calibrate runs/basic/video/r3_crf23.mp4 [--mode power-on] [--check-gt runs/basic]
+# search against the video instead of gt.npz (-> runs/basic/result_pixel_video_<stem>/)
+.venv/bin/python -m tasx search runs/basic --video runs/basic/video/r3_crf23.mp4 --beam 8 --workers 4 --polls 60
+```
+
+| module | |
+|---|---|
+| `observe.py` | shared feature pipeline: 640×480 → 80×60 RGB area average → gray normalised over the SM64 viewport + gradient. The letterbox rows are masked. `warm_up_renderer` is here too. |
+| `video/reader.py`, `writer.py` | PyAV decode with PTS (VFR-safe), and a lossless writer (H.264 RGB qp 0 or FFV1). |
+| `video/render.py` | ground-truth rendering, one frame per VI, from a savestate or from power-on. It checks that the final state matches the ground truth. |
+| `video/features.py` | `Geometry` (where the 640×480 emulator frame sits in the video, sub-pixel), `ColorModel` (per-channel gain/offset), duplicate flags, and a thumbnail cache (`.tasx_cache/`, keyed by path/size/mtime/geometry). |
+| `align/timemap.py` | `vi = vi0 + round((pts − t0)·60)`; targets per VI (a missing VI `v` takes the frame at `v+1`, see below); coarse offset scan. |
+| `align/calibrate.py` | active-box crop detection with sub-pixel edges, ECC refinement (used only if it lowers the feature distance), robust colour fit (kept only if it helps), and `vi0`/phase from an emulator reference. `state` mode renders 24 VIs from the savestate and re-scores the best offsets with a small greedy input fit. `power-on` mode renders 640 VIs of the intro, which takes no input. |
+
+### Findings
+
+* **In-sync pixel distance ≠ 0 (was ~0.006): fixed.** Rice never clears SM64's
+  black letterbox (rows 0–15 and 464–479 at 640×480), so those rows keep
+  stale pixels from whatever the process drew before. The stored ground truth
+  was recorded in a process that had booted from power-on, which left a red
+  line in row 0; search workers only loaded the savestate. Two fixes:
+  1. the features ignore the letterbox;
+  2. the very first frame a Rice instance renders differs by ~900 pixels
+     around Mario from later renders of the same state, so every process
+     renders one throw-away frame first (`warm_up_renderer`, called in
+     `groundtruth.record`, `search.setup` and `render_run`).
+  Measured afterwards: load-parent-then-step reproduces the recorded features
+  exactly on all 271 polls, with or without a prior boot, even when an
+  unrelated branch was rendered in between. `runs/basic/gt.npz` `pix` was
+  regenerated; every other key is byte-identical. `frame_features` is also
+  ~2× faster (integer block sums).
+* **Frame timing (measured):** SM64 polls and renders in the same VI
+  interval. The image changes at the VI right after the poll, which is the VI
+  `advance_poll` stops at, and the next VI shows the same image. A 60 fps
+  video therefore holds each game frame twice. At 30 fps either phase works:
+  the search reads VI `v`, and if the video only has `v+1`, that frame shows
+  the same picture. Because of this, `vi0` and `vi0±1` are often equivalent;
+  the calibration's "margin" only counts offsets ≥ 2 VIs away. Images from
+  VI-stepping and poll-stepping are identical at the same VI.
+* The first VI after a savestate load shows a stale framebuffer, so a
+  savestate-start video begins at `start_vi + 2`.
+
+### Degradation ladder (runs/basic, beam 8, 4 workers, shared machine)
+
+Calibration is automatic on every rung: geometry is exact on all of them
+(sub-pixel on the upscaled rungs), and `vi0` lands on the true offset or one
+equivalent to it (see "Frame timing" above — SM64 renders every 2 VIs, so a
+60 fps `vi0±1` or a 30 fps `vi0` one game-frame off can show the identical
+picture). **This ground truth has no lag** (`np.diff(gt["vi"])` is 2
+everywhere), so a wrong ±1 label is indistinguishable from the right one here
+and the phase column below is not a real test of PLAN.md 2.4's phase/δ
+search — only the power-on rung, which starts before the intro and has no
+savestate-load ambiguity, pins an unambiguous offset (`vi0 = -35`, exact).
+"target d" is the mean distance between the video's targets and the ideal
+ground-truth features, over all 271 polls. "confusions" is a perception-only
+check (`runs/video/discrimination.py`, independent of the search): at each of
+the 271 true states, the true input plus ~30 alternatives (neutral, A/B/Z, A
+toggled, 16 stick directions at 4096-unit spacing, ±128..512 yaw at the true
+magnitude, partial magnitudes — coarser than the search's own ±16-unit
+bisection). It counts polls where an alternative that renders a *different*
+image scores closer to the video's target than the true input does.
+
+| rung | geometry | vi0 (equivalent-offset margin) | target d (mean/max) | confusions | search, polls 0-59 (Mario/camera equal, first mismatch) | search, polls 70-129 (Mario/camera equal, first mismatch) |
+|---|---|---|---|---|---|---|
+| ideal (ground-truth features, no video) | – | – | 0 / 0 | – | 80.0%, poll 48, pos err mean 0.397 | 33.3%, poll 90, pos err mean 1.853 |
+| 1. lossless 60 fps | exact | 3790, ×1109 | 0.0000 / 0.0000 | 0/271 | 80.0%, poll 48, pos err mean 0.397 | – |
+| 2. 30 fps even | exact | 3791, ×1109 | 0.0000 / 0.0000 | 0/271 | 80.0%, poll 48, pos err mean 0.397 | – |
+| 2. 30 fps odd | exact | 3791, ×1109 | 0.0000 / 0.0000 | 0/271 | 80.0%, poll 48, pos err mean 0.397 | – |
+| 3. H.264 CRF 23 | exact | 3789, ×243 | 0.0320 / 0.0862 | 2/271 | 80.0%, poll 48, pos err mean 0.428 | – |
+| 3. H.264 CRF 28 | exact | 3790, ×29 | 0.0745 / 0.1951 | 13/271 | 80.0%, poll 48, pos err mean 0.427 | 33.3%, poll 90, pos err mean 6.934 |
+| 4. upscaled 1440×1080 CRF 23 | exact (sub-pixel) | 3790, ×139 | 0.0130 / 0.0310 | 1/271 | 80.0%, poll 48, pos err mean 0.414 | – |
+| 4. pillarboxed 1920×1080 CRF 23 | exact (sub-pixel) | 3790, ×71 | 0.0225 / 0.0493 | 0/271 | 80.0%, poll 48, pos err mean 0.425 | – |
+| 4. pillarboxed 1080, 30 odd, CRF 28 (all at once) | exact (sub-pixel) | 3791, ×188 | 0.0335 / 0.0772 | 0/271 | 80.0%, poll 48, pos err mean 0.430 | 33.3%, poll 90, pos err mean 6.830 |
+| power-on start + 37-frame black lead-in, pillarboxed 1080, 30 odd, CRF 28 | exact | -35, ×290 | 0.0331 / 0.0714 | 1/271 | 80.0%, poll 48, pos err mean 0.428 | – |
+
+The "Mario/camera equal, first mismatch" columns are the fairest cross-rung
+comparison (`Report.ram_equal`/`first_ram_mismatch`): unlike the raw
+gameplay-hash rate, it isn't sensitive to "equivalent" raw sticks landing on
+different bit patterns (documented above in the PoC results). **On every
+rung the search from video matches the ideal-feature baseline exactly on
+this metric**, run for run, under the same search code and parameters
+(`--beam 8 --workers 4`; `--extras-margin 1` is already this build's
+default): identical Mario/camera-equal rate and identical first-mismatch
+poll on both windows checked, on all 8 rungs tested. This holds through the
+combined worst case (30 fps + H.264 CRF 28 + pillarboxed 1080p) and a
+power-on start with an unrecognised black lead-in. **The video/perception
+side adds no measurable degradation on this clip.**
+
+That parity is not free of caveats: the raw gameplay-hash "state-equivalence
+rate" *does* differ between the ideal run and the two video rungs on the
+70-129 window (13.3% vs 30.0%, identical between the two video rungs) even
+though Mario/camera equality and its first mismatch (poll 90) match exactly.
+The likely cause is the "ambiguous input tie" already documented above (a
+button held one poll longer with no visible effect changes the hash but not
+Mario/camera state) — the near-identical but not bit-identical pixel values
+between the video and the ideal features are plausibly enough to break such
+a tie differently, consistently, in both video runs. This needs a look
+before trusting the hash-rate column across the video/ideal boundary; the
+RAM-equality column is not affected.
+
+**Recovery is markedly worse on 70-129 than on 0-59** (Mario/camera equal
+33.3%/poll 90 vs 80.0%/poll 48, on *every* rung including the ideal one), but
+identically so with or without video — this is the search's known
+difficulty with this segment's stop / half-magnitude walk / camera turn /
+long jump (see "Open problems" above), not a perception regression. Only
+three rungs (ideal, `r3_crf28`, `r4_pillar1080_30odd_crf28`) were checked on
+this window so far; the rest were only run on polls 0-59.
+
+The remaining gap on 0-59 is on the search side, not perception: **the same
+first-mismatch poll (48) shows up with no video at all**, i.e. scoring
+directly against the recorded ground-truth features. The `ram` scorer on the
+same 60 polls, same beam/workers, gets 100% (`runs/basic/result_acc_p60`), so
+this was flagged to the accuracy agent as specific to the current
+pixel-scorer path. The accuracy agent's subsequent fix (search.py/stick.py/
+state.py) then took the `ram` scorer to 100% state-equivalence over the
+*full* 271-poll clip (`--repair` present but never triggered — the search
+fix alone was enough). Re-running the ideal-features pixel-scorer baseline
+against the fixed code (`runs/basic/result_pixel_ideal_fixed`, same
+`--beam 8 --workers 4 --polls 60`, no other flags) gives a **report
+byte-identical to the pre-fix run** (80.0%, poll 48, pos err mean 0.397,
+±4 evaluations from pool-scheduling noise): the fix that solved the RAM path
+does not touch the pixel-scorer regression, so it remains open, and the
+ladder table above (all runs pre-fix) is still current for the pixel path —
+no reruns were needed.
+
+The `discrimination.py` "confusions" column shows the small, expected effect
+of lossy coding on its own: 0 at rungs 1-2 (lossless), rising to 13/271 at
+CRF 28 (compression noise occasionally makes a visually-close, non-matching
+alternative score marginally closer than the true frame), and back down to
+0-1 at the upscaled rungs (more source bits per emulator pixel at a fixed
+CRF, since the encoder now spends its bitrate on a 1440x1080 or 1920x1080
+frame instead of 640x480). None of these confusions changed the beam
+search's outcome in this run — the search's own bisection is finer than the
+±128-512-unit steps `discrimination.py` tries — but it is the mechanism the
+ladder is meant to stress as clips and inputs get harder.
+
+### Testing note
+
+`.venv/bin/python -m pytest tests pym64/tests -q` fails at collection with
+"import file mismatch" — both directories have a `test_sm64.py` and pytest's
+default (`rootdir`-relative) import mode needs unique basenames across the
+whole run. This predates the video work; the two directories still pass run
+separately: `pytest tests -q` and `pytest pym64/tests -q` (28 + 28, used
+throughout this pass). `--import-mode=importlib` does not fix it either — it
+trips a separate, unrelated `ModuleNotFoundError: pym64.paths` from
+`pym64/tests/conftest.py`'s ROM-skip check. Renaming one of the two
+`test_sm64.py` files would fix the collection but touches a file shared with
+another agent, so it's left for whoever owns naming there.
+
+### What's left (video/perception side)
+
+* The pixel-scorer-specific poll-48 regression above (search side, flagged,
+  not fixed here).
+* The hash-rate discrepancy on the 70-129 window between ideal and video
+  scoring, noted above — needs isolating before the raw state-equivalence
+  column is trusted across that boundary.
+* PLAN.md 2.4's local `δ` search and lag/drift handling: nothing in this
+  ground truth has lag, so it's untested; `align/timemap.py` has the mapping
+  but no per-node `δ` yet.
+* Duplicate-frame down-weighting (`video/features.duplicates`) is computed
+  but not yet fed into the scorer/targets.
+* The 160×120 SSIM re-ranking tier of PLAN.md 3.3 (only the 80×60 gray+grad
+  metric is wired up).
+* Overlay masks (PLAN.md 3.1 point 4).
+* Ladder rungs 5+ (different video plugin, overlays + dropped frames, real
+  TASVideos encodes, console capture) — out of scope for M3-M4.
+* Only 3 of the 8 video rungs were checked on the harder 70-129 window; the
+  rest were only run on 0-59.

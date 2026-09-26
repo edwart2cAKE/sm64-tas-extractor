@@ -1,0 +1,163 @@
+"""Video CLI commands (registered by :mod:`tasx.cli`).
+
+    tasx render-gt  runs/basic [-o runs/basic/video/gt60.mkv] [--power-on]
+    tasx degrade    runs/basic/video/gt60.mkv [-o runs/basic/video] [--rungs r2_30even,...]
+    tasx calibrate  VIDEO [--mode state|power-on] [-o VIDEO.calib.json] [--crop x,y,w,h]
+    tasx search     runs/basic --scorer pixel --video VIDEO [--calib VIDEO.calib.json] ...
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+# degradation ladder (PLAN.md 10.2 rungs 1-4) as ffmpeg arguments applied to the
+# lossless 60 fps ground-truth video. ``None`` = the source itself.
+_X264 = ["-c:v", "libx264", "-preset", "medium", "-pix_fmt", "yuv420p"]
+_LOSSLESS = ["-c:v", "libx264rgb", "-qp", "0", "-preset", "veryfast", "-pix_fmt", "rgb24"]
+_EVEN = "select=not(mod(n\\,2)),setpts=N/30/TB"
+_ODD = "select=mod(n\\,2),setpts=N/30/TB"
+_UP = "scale=1440:1080:flags=lanczos"
+_PILLAR = _UP + ",pad=1920:1080:240:0:black"
+RUNGS: dict[str, tuple[str, list]] = {
+    "r1_lossless60": ("mkv", []),
+    "r2_30even": ("mkv", ["-vf", _EVEN, "-r", "30", *_LOSSLESS]),
+    "r2_30odd": ("mkv", ["-vf", _ODD, "-r", "30", *_LOSSLESS]),
+    "r3_crf23": ("mp4", [*_X264, "-crf", "23"]),
+    "r3_crf28": ("mp4", [*_X264, "-crf", "28"]),
+    "r4_1440_crf23": ("mp4", ["-vf", _UP, *_X264, "-crf", "23"]),
+    "r4_pillar1080_crf23": ("mp4", ["-vf", _PILLAR, *_X264, "-crf", "23"]),
+    # the M4 exit criterion: 30 fps + H.264 + upscaled, all at once
+    "r4_pillar1080_30odd_crf28": ("mp4", ["-vf", _ODD + "," + _PILLAR, "-r", "30", *_X264, "-crf", "28"]),
+}
+
+
+def _rom(args) -> str:
+    rom = args.rom or os.environ.get("SM64_ROM")
+    if not rom:
+        sys.exit("give --rom or set SM64_ROM")
+    return rom
+
+
+def cmd_render_gt(args) -> None:
+    from pym64 import Emulator
+
+    from .. import groundtruth as G
+    from .render import render_run
+
+    run_dir = Path(args.run)
+    gt = G.load(run_dir / "gt.npz")
+    out = Path(args.out) if args.out else run_dir / "video" / ("gt60_poweron.mkv" if args.power_on else "gt60.mkv")
+    with Emulator(_rom(args)) as emu:
+        start, prefix = G.start_state(emu, Path(args.start_cache))
+        meta = render_run(emu, gt["inputs"], out, start=start, prefix=prefix if args.power_on else None,
+                          progress=lambda n: print(f"  {n} frames", flush=True))
+    ok = meta["final_hash"] == int(gt["hash"][-1])
+    print(f"wrote {out}: {meta['frames']} frames at 60 fps, first VI {meta['first_vi']}, "
+          f"{meta['polls']} polls; final state matches ground truth: {ok}"
+          + (f"; prefix reaches the start VI: {meta['prefix_reaches_start_vi']}" if args.power_on else ""))
+    if not ok:
+        sys.exit("rendered run does not reproduce the ground truth")
+
+
+def cmd_degrade(args) -> None:
+    src = Path(args.video)
+    out_dir = Path(args.out) if args.out else src.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+    names = args.rungs.split(",") if args.rungs else list(RUNGS)
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        sys.exit("ffmpeg not found (install it with your package manager, e.g. `sudo pacman -S ffmpeg`)")
+    for name in names:
+        ext, extra = RUNGS[name]
+        dst = out_dir / f"{name}.{ext}"
+        if not extra:
+            if dst.resolve() != src.resolve():
+                shutil.copyfile(src, dst)
+        else:
+            cmd = [ffmpeg, "-y", "-loglevel", "error", "-i", str(src), "-threads", "2", *extra, "-an", str(dst)]
+            subprocess.run(cmd, check=True)
+        print(f"{name:28s} -> {dst} ({dst.stat().st_size / 1e6:.1f} MB)", flush=True)
+
+
+def _parse_crop(s):
+    from .features import Geometry
+
+    if not s:
+        return None
+    x, y, w, h = (float(v) for v in s.split(","))
+    return Geometry(x, y, w, h)
+
+
+def cmd_calibrate(args) -> None:
+    from pym64 import Emulator
+
+    from .. import groundtruth as G
+    from ..align.calibrate import calibrate
+
+    video = Path(args.video)
+    out = Path(args.out) if args.out else video.with_suffix(".calib.json")
+    with Emulator(_rom(args)) as emu:
+        start, _ = G.start_state(emu, Path(args.start_cache))
+        cal = calibrate(video, emu, start, args.mode, geometry=_parse_crop(args.crop), ecc=not args.no_ecc)
+    cal.save(out)
+    print(f"wrote {out}: vi0 {cal.vi0}, fps {cal.fps}, phase {cal.phase}, "
+          f"geometry ({cal.geometry.x:.1f}, {cal.geometry.y:.1f}, {cal.geometry.w:.1f}, {cal.geometry.h:.1f}), "
+          f"synced distance {cal.align_cost:.4f}, margin x{cal.align_margin:.1f}")
+    if args.check_gt:
+        from ..align.calibrate import targets_from_video
+
+        gt = G.load(Path(args.check_gt) / "gt.npz")
+        tg = targets_from_video(video, cal)
+        from ..observe import pixel_distance
+
+        ds = [pixel_distance(tg[int(v)], gt["pix"][i]) for i, v in enumerate(gt["vi"]) if int(v) in tg]
+        print(f"video targets vs ground-truth frames: {len(ds)}/{len(gt['vi'])} polls covered, "
+              f"distance mean {np.mean(ds):.4f} max {np.max(ds):.4f}")
+
+
+def video_search_targets(args, run_dir: Path, gt: dict, n: int, lookahead: int) -> dict:
+    """``tasx search --video``: targets from the calibrated video instead of ``gt.npz``."""
+    from ..align.calibrate import Calibration, targets_from_video
+
+    video = Path(args.video)
+    cal = Calibration.load(args.calib or video.with_suffix(".calib.json"))
+    vis = gt["vi"][: n + lookahead]
+    tg = targets_from_video(video, cal, vi_min=int(vis[0]) - 2, vi_max=int(vis[-1]) + 1)
+    missing = [int(v) for v in vis[:n] if int(v) not in tg]
+    print(f"video targets: {len(tg)} VIs from {video.name} (vi0 {cal.vi0}, fps {cal.fps}); "
+          f"{len(missing)} of {n} poll VIs without a frame", flush=True)
+    if not args.out:
+        args.out = str(run_dir / f"result_pixel_video_{video.stem}")
+    return tg
+
+
+def add_search_args(p) -> None:
+    p.add_argument("--video", help="score against this calibrated video (implies --scorer pixel)")
+    p.add_argument("--calib", help="calibration JSON (default: VIDEO.calib.json)")
+
+
+def add_commands(sub) -> None:
+    p = sub.add_parser("render-gt", help="render a ground-truth run to a lossless 60 fps video")
+    p.add_argument("run")
+    p.add_argument("-o", "--out")
+    p.add_argument("--power-on", action="store_true", help="start at power-on (prefix + run)")
+    p.set_defaults(fn=cmd_render_gt)
+    p = sub.add_parser("degrade", help="build degradation-ladder videos (PLAN.md 10.2) with ffmpeg")
+    p.add_argument("video")
+    p.add_argument("-o", "--out")
+    p.add_argument("--rungs", help="comma-separated subset of: " + ",".join(RUNGS))
+    p.set_defaults(fn=cmd_degrade)
+    p = sub.add_parser("calibrate", help="crop/scale/colour/vi0/phase of a video")
+    p.add_argument("video")
+    p.add_argument("--mode", default="state", choices=["state", "power-on"],
+                   help="video starts at the start savestate (PoC) or at power-on")
+    p.add_argument("-o", "--out")
+    p.add_argument("--crop", help="override geometry: x,y,w,h of the 640x480 emulator frame in video pixels")
+    p.add_argument("--no-ecc", action="store_true")
+    p.add_argument("--check-gt", metavar="RUN", help="compare the video targets with RUN/gt.npz")
+    p.set_defaults(fn=cmd_calibrate)

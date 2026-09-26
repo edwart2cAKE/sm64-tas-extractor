@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pym64"
+version = "0.1.0"
+description = "Programmatic Python interface to a (patched) Mupen64Plus core for TAS / input search"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+test = ["pytest>=7", "pillow"]
+fast = ["xxhash"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+pym64 = ["native/*.c"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

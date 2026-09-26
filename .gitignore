@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+
+# pym64 build output (sources + compiled core/plugins; rebuilt by pym64/scripts/build_mupen64plus.sh)
+pym64/third_party/
+
+# run data: ground truth, savestates, search results, rendered videos, scratch scripts.
+# Savestates contain game memory, so they must not be committed.
+runs/
+
+# ROMs and emulator artefacts - never commit these
+*.z64
+*.n64
+*.v64
+*.st
+*.state
+*.eep
+*.sra
+*.fla
+
+# editors / OS
+.vscode/
+.idea/
+.zed/
+*.swp
+.DS_Store
