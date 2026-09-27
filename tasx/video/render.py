@@ -86,6 +86,8 @@ def render_run(emu, inputs: np.ndarray, out: "str | Path", *, start: Optional[Sa
                 progress(w.n)
         n_frames = w.n
     emu.clear_queue()
+    if first_vi is None:
+        raise RuntimeError(f"no frame was rendered for {out}: nothing to write")
     meta = {
         "video": out.name,
         "fps": 60,

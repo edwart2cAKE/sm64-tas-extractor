@@ -74,18 +74,19 @@ def _clamp8(v: int) -> int:
     return v
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class Input:
-    """One controller sample: buttons plus analog stick (int8 X/Y)."""
+    """One controller sample: buttons plus analog stick (int8 X/Y). ``buttons``
+    accepts a :class:`Button`, an int, or a string such as ``"A|B"``."""
 
     buttons: Button = Button.NONE
     x: int = 0
     y: int = 0
 
-    def __post_init__(self):
-        object.__setattr__(self, "buttons", parse_buttons(self.buttons))
-        object.__setattr__(self, "x", _clamp8(self.x))
-        object.__setattr__(self, "y", _clamp8(self.y))
+    def __init__(self, buttons: Union[Button, str, int, None] = Button.NONE, x: int = 0, y: int = 0):
+        object.__setattr__(self, "buttons", parse_buttons(buttons))
+        object.__setattr__(self, "x", _clamp8(x))
+        object.__setattr__(self, "y", _clamp8(y))
 
     # -- conversions ---------------------------------------------------------
     @property
@@ -117,7 +118,7 @@ class Input:
         return bool(self.buttons & parse_buttons(b))
 
     def __str__(self) -> str:
-        names = [b.name for b in Button if b and b in self.buttons]
+        names = [b.name for b in Button if b and b in self.buttons and b.name]
         return f"Input({'|'.join(names) or '-'}, x={self.x}, y={self.y})"
 
 

@@ -2,7 +2,7 @@ import struct
 
 import numpy as np
 
-from pym64 import Input, M64Header, Movie, make_movie, read_m64, write_m64
+from pym64 import Input, M64Header, Movie, read_m64, write_m64
 from pym64.rom import RomInfo
 
 

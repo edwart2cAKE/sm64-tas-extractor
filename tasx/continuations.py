@@ -127,7 +127,7 @@ def turning_policies(table, inp: Input, world: Optional[int], mag: float,
     """The "keep turning" continuations that apply to this candidate (maybe none)."""
     out: list[Policy] = []
     rate = turn_rate(world, hist, allow_start)
-    if rate is not None:
+    if rate is not None and world is not None:          # turn_rate is None without a world yaw
         out.append(turn_world_policy(table, inp, world, mag, rate))
     ang = raw_rotation(inp, hist, allow_start)
     if ang is not None:

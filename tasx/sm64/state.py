@@ -67,8 +67,7 @@ class GameplayHasher:
         skip = set(EXCLUDE_WORDS) | {a for a, _ in MASKED_WORDS}
         if not timing:
             skip |= {a + k for a, n in TIMING_REGIONS for k in range(0, n, 4)}
-        skip = sorted(skip)
-        for a in skip:
+        for a in sorted(skip):
             if a > start:
                 regions.append((start, a - start))
             start = a + 4

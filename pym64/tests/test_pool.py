@@ -1,5 +1,4 @@
 """Cross-process tests: every worker is a separate process with its own core."""
-import numpy as np
 
 from pym64 import Input
 from pym64.pool import EmulatorPool

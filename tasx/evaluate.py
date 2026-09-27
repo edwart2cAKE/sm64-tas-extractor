@@ -28,13 +28,17 @@ class Report:
     first_equiv_divergence: int = -1
     final_equiv_equal: bool = False
 
+    @staticmethod
+    def _poll_or_never(p: int) -> str:
+        return "never" if p < 0 else f"poll {p}"
+
     def lines(self) -> list[str]:
         div = "never" if self.first_divergence < 0 else f"poll {self.first_divergence}"
         mis = "never" if self.first_ram_mismatch < 0 else f"poll {self.first_ram_mismatch}"
         return [
             f"polls compared          {self.polls}",
             f"state-equivalence rate  {self.equiv_equal:.1%}  (gameplay RAM minus CPU-timing artefacts; "
-            f"first divergence: {'never' if self.first_equiv_divergence < 0 else f'poll {self.first_equiv_divergence}'})",
+            f"first divergence: {self._poll_or_never(self.first_equiv_divergence)})",
             f"bit-identical rate      {self.hash_equal:.1%}  (gameplay-RAM hash incl. timing artefacts)",
             f"Mario/camera RAM equal  {self.ram_equal:.1%}  (first mismatch: {mis})",
             f"first divergence        {div}",
@@ -52,21 +56,21 @@ def evaluate(emu, start: SaveState, gt: dict, inputs: list[int]) -> Report:
     gt_equiv = equivalence_hashes(emu, start, gt["inputs"][:n])
     equiv = GameplayHasher(emu.rdram, timing=False)
     emu.load_state(start)
-    heq, eeq, req, perr = [], [], [], []
+    heq_l, eeq_l, req_l, perr = [], [], [], []
     for i in range(n):
         emu.set_input(int(inputs[i]))
         emu.advance_poll()
-        heq.append(hasher() == int(gt["hash"][i]))
-        eeq.append(equiv() == gt_equiv[i])
+        heq_l.append(hasher() == int(gt["hash"][i]))
+        eeq_l.append(equiv() == gt_equiv[i])
         o = ram_obs(g)
-        req.append(bool(np.array_equal(o, gt["ram"][i])))
+        req_l.append(bool(np.array_equal(o, gt["ram"][i])))
         perr.append(float(np.linalg.norm(o[:3] - gt["ram"][i][:3])))
-    heq = np.array(heq)
+    heq = np.array(heq_l)
     div = int(np.argmin(heq)) if not heq.all() else -1
-    req = np.array(req)
+    req = np.array(req_l)
     mis = int(np.argmin(req)) if not req.all() else -1
     raw = np.mean([int(inputs[i]) == int(gt["inputs"][i]) for i in range(n)])
-    eeq = np.array(eeq)
+    eeq = np.array(eeq_l)
     ediv = int(np.argmin(eeq)) if not eeq.all() else -1
     return Report(n, float(heq.mean()), float(np.mean(req)), div, mis, max(perr), float(np.mean(perr)),
                   float(raw), bool(heq[-1]), float(eeq.mean()), ediv, bool(eeq[-1]))

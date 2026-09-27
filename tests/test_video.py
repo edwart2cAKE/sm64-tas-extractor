@@ -8,7 +8,7 @@ from tasx.observe import (EMU_H, EMU_W, VIEW_BOTTOM, VIEW_TOP, downscale, featur
 av = pytest.importorskip("av")
 cv2 = pytest.importorskip("cv2")
 
-from tasx.align.calibrate import (EMU_VIEW, detect_bbox, fit_color, geometry_from_bbox,  # noqa: E402
+from tasx.align.calibrate import (detect_bbox, fit_color, geometry_from_bbox,  # noqa: E402
                                   refine_geometry_ecc)
 from tasx.align.timemap import TimeMap, frame_vis_rel, offset_costs, video_targets  # noqa: E402
 from tasx.video.features import ColorModel, Geometry, duplicates, features  # noqa: E402
@@ -288,3 +288,50 @@ def test_propose_mask_finds_an_overlay_and_nothing_else():
     assert len(boxes) == 1 and 0 < area < 0.1
     r0, c0, r1, c1 = boxes[0]
     assert r0 <= 45 and r1 >= 50 and c0 <= 3 and c1 >= 12
+
+
+def test_preflight_frame_timing():
+    from tasx.video.preflight import frame_timing
+    t60 = frame_timing(np.arange(600) / 60.0)
+    assert t60["kind"] == "60" and t60["drops"] == 0 and t60["irregular"] == 0
+    t30 = frame_timing(np.arange(300) / 30.0)
+    assert t30["kind"] == "30" and t30["drops"] == 0
+    pts = np.delete(np.arange(600) / 60.0, [100, 250, 400])       # three dropped frames
+    d = frame_timing(pts)
+    assert d["kind"] == "60" and d["drops"] == 3 and d["irregular"] == 0
+    rng = np.random.default_rng(0)
+    vfr = np.cumsum(rng.choice([1, 2, 1.5], 600)) / 60.0           # 1.5-VI intervals: irregular
+    assert frame_timing(vfr)["irregular"] > 0.05
+
+
+def test_preflight_leadin_and_verdict():
+    from tasx.video.preflight import Report, black_leadin, verdict
+    small = np.zeros((10, 60, 80, 3), np.float32)
+    small[4:] = 120.0
+    assert black_leadin(small) == 4
+    r = Report("v")
+    r.add("a", "x", "ok")
+    assert verdict(r) == "GO"
+    r.add("b", "x", "caution")
+    assert verdict(r) == "GO WITH CAUTION"
+    r.add("c", "x", "untested")
+    assert verdict(r).startswith("UNTESTED")
+    r.add("d", "x", "fail")
+    assert verdict(r) == "NO-GO"
+
+
+def test_stale_frame_rule_leaves_runs_alone():
+    """SM64 itself can put new pictures one VI late for a stretch (seen in the
+    level-entry transition): every fresh VI then 'repeats', a run of the pattern.
+    Only an isolated repeat is a stale capture; a run must be left alone."""
+    from tasx.align.timemap import TimeMap, video_targets
+    frames = []
+    for vi in range(80):
+        g = vi // 2
+        if 30 <= vi < 50:
+            g = (vi - 1) // 2                  # pictures shifted one VI late in this stretch
+        frames.append(g)
+    dup = np.array([k > 0 and g == frames[k - 1] for k, g in enumerate(frames)])
+    tm, pts, feats = TimeMap(0, 0.0), np.arange(len(frames)) / 60.0, np.array(frames, float)[:, None]
+    tg, plain = video_targets(tm, pts, feats, dup=dup), video_targets(tm, pts, feats, dup=None)
+    assert all(np.array_equal(tg[v], plain[v]) for v in plain)

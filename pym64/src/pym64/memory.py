@@ -14,6 +14,7 @@ from __future__ import annotations
 import ctypes
 import struct
 import sys
+from typing import Any
 
 import numpy as np
 
@@ -23,10 +24,10 @@ if sys.byteorder != "little":  # pragma: no cover
 
 class RDRAM:
     def __init__(self, ptr: int, size: int):
-        self.ptr = int(ptr)
+        self.base_ptr = int(ptr)          # host address of RDRAM (not the ptr() method)
         self.size = int(size)
         arr_t = ctypes.c_uint32 * (self.size // 4)
-        self._carr = arr_t.from_address(self.ptr)
+        self._carr = arr_t.from_address(self.base_ptr)
         #: zero-copy numpy view of RDRAM as host-endian uint32 words
         self.words: np.ndarray = np.ctypeslib.as_array(self._carr)
         #: same memory as raw host bytes (NOT N64 byte order)
@@ -154,6 +155,7 @@ class RDRAM:
     def hash(self, regions=None) -> int:
         """Fast 64-bit hash of RDRAM (or of ``[(addr, size), ...]`` regions,
         word aligned). Uses xxhash if installed, else blake2b."""
+        h: Any    # xxhash.xxh3_64 or hashlib.blake2b: both have update() and digest()
         try:
             import xxhash
 

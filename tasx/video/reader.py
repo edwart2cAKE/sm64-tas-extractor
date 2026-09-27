@@ -43,11 +43,13 @@ def iter_frames(path: "str | Path", every: int = 1, only: Optional[set] = None
     """Yield ``(index, pts_seconds, rgb uint8 (H, W, 3))``. ``every`` keeps every
     n-th decoded frame, ``only`` keeps the given indices (decoding continues
     through the others, which is cheap next to the RGB conversion)."""
+    if only is not None and not only:
+        return                                  # asked for no frames
     av = _av()
     with av.open(str(path)) as c:
         s = c.streams.video[0]
         s.thread_type = "AUTO"
-        last = max(only) if only else None
+        last = max(only) if only else -1
         for i, fr in enumerate(c.decode(s)):
             if only is not None:
                 if i not in only:

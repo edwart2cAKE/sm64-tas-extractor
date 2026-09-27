@@ -14,9 +14,146 @@ for the design and `task.md` for the original brief.
 
 ```sh
 pym64/scripts/build_mupen64plus.sh              # once: patched core + plugins
-.venv/bin/pip install -e 'pym64[test,fast]' -e .
+.venv/bin/pip install -e 'pym64[test,fast]' -e '.[video,dev]'
 export SM64_ROM="/path/to/Super Mario 64 (USA).z64"
 ```
+
+## Static analysis (run before tests and searches)
+
+Two checks, configured once in the root `pyproject.toml` for both `tasx/` and
+`pym64/`. Both must pass before you run the tests or start a search:
+
+```sh
+.venv/bin/ruff check          # lint: pyflakes, pycodestyle, bugbear
+.venv/bin/mypy                # types: tasx/ and pym64/src/pym64
+.venv/bin/python -m pytest tests -q && .venv/bin/python -m pytest pym64/tests -q
+```
+
+"Clean" means `ruff` prints *All checks passed!* and `mypy` prints *Success:
+no issues found*. Both exit 0, so they work as a gate in scripts or CI. Run
+the two pytest directories as separate commands (see "Testing note" below).
+
+About the configuration:
+- **ruff** checks correctness rules only: pyflakes (`F`), pycodestyle errors
+  and warnings (`E`, `W`) and bugbear (`B`), with 120-column lines.
+  - Style-only families (import order, annotation modernisation) are off.
+    They would rewrite hundreds of lines against the codebase's own style.
+  - `B905` (`zip()` without `strict=`) is off, since many zips here pair
+    sequences of different lengths on purpose.
+  - The project config overrides any user-level ruff config;
+    `ruff check --show-settings FILE` shows which one applies.
+- **mypy** targets Python 3.12. The project declares 3.10+ but has only ever
+  run on 3.14, and at a 3.12 target mypy can't flag standard-library APIs
+  added in 3.11 or 3.12. It can't target lower, because numpy's own stubs use
+  3.12 syntax that mypy can't parse at a lower target.
+  - `av`, `cv2` and `xxhash` publish no type stubs, so only those are exempt
+    from import checking.
+  - Don't silence a finding with a blanket ignore. Fix it, or use a targeted
+    `# type: ignore[code]` with a reason.
+
+What the first run found and fixed (115 mypy + 16 ruff findings, now 0).
+These bugs were real:
+- **`RDRAM.ptr()` could never be called.** `pym64.memory.RDRAM` stored its
+  base address in an attribute named `ptr`, which shadowed the method. The
+  attribute is now `base_ptr`.
+- **Workers crashed on Python 3.10–3.12.** Search workers attached shared
+  memory with `SharedMemory(track=False)`, a keyword that only exists from
+  3.13, so they raised `TypeError`. Now gated on the version, with the
+  resource-tracker fallback on older versions. That fallback is untested:
+  only 3.14 is available here.
+- **`iter_frames(only=set())`** compared an int with `None`. It now yields
+  nothing.
+- **`render_run`** raised `int(None)` when no frame was written. It now gives
+  a clear error.
+
+Most of the rest were type-precision issues, fixed at the root:
+- `SM64.ram` is typed as `RDRAM`.
+- Worker context and arena accessors raise a clear error when setup hasn't
+  run.
+- `Input` has an explicit constructor that accepts `"A|B"`-style strings
+  while its field stays a `Button`.
+- `Emulator.reset()`/`power_on_state` raise a clear error before a ROM is
+  loaded, instead of loading `None`.
+
+Verification: the tests pass, and three fixed searches produce
+byte-identical inputs before and after: RAM scorer, RAM with `--repair`, and
+pixel from the rung-6 video. The `--repair` run triggered no repair, though,
+so the repair path's edits (`score_raws`/`score_intents` accessors, the
+`stop()` rebinding) are covered only by its two unit tests, which use the
+in-process runner.
+
+## Video pre-flight (run before a search)
+
+A search takes hours per minute of video; checking the video first takes about
+a minute:
+
+```sh
+tasx preflight VIDEO [--mode auto|power-on|state] [-o VIDEO.calib.json] [--json report.json]
+```
+
+It never runs the search, and it runs in two stages:
+- **Container and picture**, no emulator: frame rate (from the timestamps, so
+  variable frame rate shows up), dropped frames (timestamp gaps), the active
+  picture box (pillar- or letterboxed) and its scale, and a black lead-in.
+- **Calibration**, a minute at most:
+  - **Offset.** `auto` tries `power-on` first. That's the only mode without
+    the state-mode offset ambiguity, and it's accepted when the offset is
+    unambiguous and the floor is within the validated range. Otherwise it
+    falls back to the PoC start savestate.
+  - **Offset confidence:** the paired t, ties, and cost ratio.
+  - **Overlay mask.**
+  - **Rendering floor,** the synced distance.
+  - **Repeat structure:** the 60 fps pairing, and the repeats the stale-frame
+    rule will act on.
+
+It saves the calibration for `tasx search --video VIDEO --calib ...`, prints a
+report, and ends with a verdict:
+
+| verdict | meaning |
+|---|---|
+| GO | every check is inside what the degradation ladder validated |
+| GO WITH CAUTION | validated, but lossy (another plugin's floor, an ambiguous offset) or not checkable (overlays in `state` mode) |
+| UNTESTED | something is outside every rung (variable frame rate, floor > 1.0, scale > ×2.25, mask > 8%); the search may still work, nobody has measured it |
+| NO-GO | calibration failed, or the overlay proposal was refused (exit code 1) |
+
+Thresholds come only from measured rungs, and each check says which one
+(`tasx/video/preflight.py`):
+- **Rendering floor:** ≤ 0.1 means same setup (rungs 1–4 and 6: ≤ 0.04).
+  ≤ 1.0 means another-plugin-like (rung 5: 0.66).
+- **Overlay mask area:** up to 8% (rung 6).
+- **Scale:** up to ×2.25 (rung 4).
+- **Search-time estimate:** uses 3.3–22.3 s/poll at 12 workers. 3.3 is the
+  pixel scorer on easy windows (rungs 5–6, polls 0–45). 22.3 is the hardest
+  stretch measured, the RAM scorer with `--repair` over the stick circle. The
+  pixel scorer has never been timed on a hard stretch.
+
+On the ladder's own videos:
+
+| video | verdict | deciding checks |
+|---|---|---|
+| clean power-on (`gt60_poweron.mkv`) | GO | vi0 1, t 11.6, floor 0.000 |
+| rung 6 (`r6_overlay_dropdup.mkv`) | GO | 3 drops, 8.0% mask, floor 0.000 |
+| rung 5, power-on (`gt60_poweron_glide.mkv`) | GO WITH CAUTION | floor 0.657 |
+| rung 5, mid-game (`gt60_glide.mkv`) | UNTESTED | offset tied with [3790, 3791] (t 0.2), floor 3.4 |
+| rung 2 (`r2_30odd.mkv`), rung 4 (`r4_pillar1080_30odd_crf28.mp4`) | GO WITH CAUTION | overlays not checkable in `state` mode |
+
+About repeat patterns ("a repeat on a picture VI, then a new picture"):
+- **Isolated patterns are stale captures.** The pre-flight reports them as
+  "stale frames", and the stale-frame rule repairs them from the next VI
+  (validated: rung 6, polls 14 and 30).
+- **Runs of the pattern come from SM64 itself**, and the report shows them as
+  "pairing shifts". The clean power-on render has 56 such VIs, in two runs,
+  checked against the emulator's own poll VIs:
+  - **VIs 714–774:** after a lag frame at VI 713 the game's pictures move to
+    the other VI parity, so every repeat on the usual parity matches.
+  - **VIs 3714–3770**, the level-entry transition: polls stay on the usual
+    parity but each picture appears one VI after its poll.
+- **An earlier version of the rule broke the second case**, and that was
+  caught here. It acted on every pattern, and in that stretch it would have
+  given about 28 poll VIs the *next* picture. The rule now only acts on
+  isolated patterns, judged over the whole video. On both clean power-on
+  renders (Rice, glide64mk2) it then changes the target at none of the 2,012
+  poll VIs, and rung 6's two stale frames are still repaired.
 
 ## Proof of concept
 
@@ -677,9 +814,11 @@ frames:
 - **Drops need nothing new.** A dropped poll VI already takes the frame at
   `v + 1`, which is the second copy of the same picture.
 - **Stale duplicates do need handling.** SM64 shows each game frame on a
-  fresh VI and then a repeat. A frame on a fresh VI that repeats its
-  predecessor, while the next VI's frame differs, is a stale capture; that
-  VI takes the frame at `v + 1`.
+  fresh VI and then a repeat. An *isolated* frame on a fresh VI that repeats
+  its predecessor, while the next VI's frame differs, is a stale capture;
+  that VI takes the frame at `v + 1`. Runs of that pattern come from SM64
+  itself (see "About repeat patterns" in the pre-flight section) and are left
+  alone.
 - **Phase-aware.** Which VI parity is fresh is measured from the duplicate
   rates. A first version without that fired on almost every poll of
   `r3_crf23`: its calibrated vi0 is 3789, an equivalent offset that puts

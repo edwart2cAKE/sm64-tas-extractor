@@ -11,9 +11,38 @@ dependencies = ["numpy", "pym64"]
 
 [project.optional-dependencies]
 video = ["av", "opencv-python-headless"]
+dev = ["ruff", "mypy", "pytest"]
 
 [project.scripts]
 tasx = "tasx.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["tasx*"]
+
+# Static analysis (README "Static analysis"). One config for the whole repo,
+# including pym64/, which has no [tool.ruff] / [tool.mypy] of its own.
+[tool.ruff]
+line-length = 120
+extend-exclude = ["pym64/third_party", "runs"]
+
+[tool.ruff.lint]
+# correctness-focused: pyflakes, pycodestyle errors/warnings, bugbear.
+# Style-only families (import order, annotation modernisation) are left out:
+# they would rewrite hundreds of lines against the codebase's own style.
+select = ["F", "E", "W", "B"]
+ignore = [
+    "B905",  # zip() without strict=: many zips here pair sequences of different lengths on purpose
+]
+
+[tool.mypy]
+# The runtime floor is Python 3.10 (requires-python), but the checker targets
+# 3.12: numpy's own type stubs use 3.12 syntax (`type` statements) and mypy
+# can't parse them at a lower target.
+python_version = "3.12"
+files = ["tasx", "pym64/src/pym64"]
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+# no type stubs published for these
+module = ["av", "av.*", "cv2", "xxhash"]
+ignore_missing_imports = true

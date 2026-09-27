@@ -126,8 +126,8 @@ class StickTable:
     def __init__(self, tab: np.ndarray):
         self.tab = tab
         r = np.arange(-128, 128)
-        rx, ry = np.meshgrid(r, r, indexing="ij")
-        rx, ry = rx.ravel(), ry.ravel()
+        gx, gy = np.meshgrid(r, r, indexing="ij")
+        rx, ry = gx.ravel(), gy.ravel()
         rel, mag, nz = intended(tab, rx, ry)
         # every raw stick, indexed [x + 128, y + 128], for describe()
         self._rel = rel.reshape(256, 256).astype(np.int64)
@@ -144,7 +144,7 @@ class StickTable:
 
     def raw_for(self, rel_yaw: int, mag: float = FULL_MAG) -> tuple[int, int]:
         """Raw stick whose relative intended yaw is closest to ``rel_yaw`` at level ``mag``."""
-        yaws, xs, ys = self.levels[min(self.MAG_LEVELS, key=lambda l: abs(l - mag))]
+        yaws, xs, ys = self.levels[min(self.MAG_LEVELS, key=lambda lvl: abs(lvl - mag))]
         rel_yaw &= 0xFFFF
         i = int(np.searchsorted(yaws, rel_yaw))
         cands = [(i - 1) % len(yaws), i % len(yaws)]
@@ -153,7 +153,7 @@ class StickTable:
 
     def raws_near(self, rel_yaw: int, radius: int, mag: float = FULL_MAG) -> list[tuple[int, int]]:
         """Canonical raws of every distinct reachable yaw within ``radius`` of ``rel_yaw``."""
-        yaws, xs, ys = self.levels[min(self.MAG_LEVELS, key=lambda l: abs(l - mag))]
+        yaws, xs, ys = self.levels[min(self.MAG_LEVELS, key=lambda lvl: abs(lvl - mag))]
         sel = np.nonzero(yaw_dist(yaws, rel_yaw & 0xFFFF) <= radius)[0]
         return [(int(xs[j]), int(ys[j])) for j in sel]
 

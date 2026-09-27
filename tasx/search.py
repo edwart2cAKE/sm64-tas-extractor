@@ -21,6 +21,7 @@ so they run the same in-process or inside a :class:`pym64.pool.EmulatorPool`.
 from __future__ import annotations
 
 import math
+import sys
 import time
 from dataclasses import dataclass, field
 from typing import Optional
@@ -31,7 +32,7 @@ from pym64 import Button, Input, SaveState
 from pym64.sm64 import SM64
 
 from .observe import Scorer, warm_up_renderer
-from .continuations import Hist, turning_policies
+from .continuations import Hist, Policy, turning_policies
 from .sm64.state import GameplayHasher, ram_obs
 from .sm64.stick import FULL_MAG, StickTable, stick_table, yaw_dist
 
@@ -91,6 +92,21 @@ class Context:
 
 
 _CTX: Optional[Context] = None
+
+
+def _ctx() -> Context:
+    """This process's worker context; setup() must have run here."""
+    if _CTX is None:
+        raise RuntimeError("tasx.search.setup() has not run in this process")
+    return _CTX
+
+
+def _arena() -> "StateArena":
+    """This process's state arena; attach_arena() (or a LocalRunner) must have run here."""
+    arena = _ctx().arena
+    if arena is None:
+        raise RuntimeError("no state arena attached in this process")
+    return arena
 
 
 def scorer_mask_cells(emu) -> int:
@@ -153,7 +169,11 @@ def _evaluate(ctx: Context, state: SaveState, inp: Input, hist: Optional[Hist] =
     # optimistic lookahead: a candidate is as good as the best of a few plausible
     # continuations (hold the stick in world space, hold the raw stick, let go of it)
     look, differed, _ = _lookahead(ctx, inp, world, mag, d0, "world")
-    policies = (["raw"] if differed else []) + (["neutral"] if world is not None else [])
+    policies: list[str | Policy] = []
+    if differed:
+        policies.append("raw")
+    if world is not None:
+        policies.append("neutral")
     if p.turning:
         policies += turning_policies(ctx.table, inp, world, mag, hist,
                                      d0 is not None and d0 <= p.turn_start_d0)
@@ -187,7 +207,7 @@ def _cannot_beat(partial: float, max_weight: float, bound: float) -> bool:
     return partial / max_weight > bound * (1.0 + 1e-9) + 1e-12
 
 
-def _lookahead(ctx: Context, inp: Input, world, mag, d0, policy: str, bound: float = math.inf):
+def _lookahead(ctx: Context, inp: Input, world, mag, d0, policy: "str | Policy", bound: float = math.inf):
     """Continue ``lookahead`` polls from the stepped state. Returns (weighted mean
     distance, whether the world-yaw continuation ever differed from the raw stick,
     polls run). Stops early with ``inf`` once the mean can't end up <= ``bound``."""
@@ -347,7 +367,7 @@ def expand_gen(T, p: Params, cam: Optional[int], face: int, prev_value: int,
             sets.append(bset)
             if len(sets) >= p.joint_button_sets:
                 break
-    joint = [[] for _ in sets]
+    joint: list[list[int]] = [[] for _ in sets]
     yield from _lockstep([stick_search(b, o) for b, o in zip(sets, joint)])
     return [done[v] for v in dict.fromkeys(v for o in orders + joint for v in o)]
 
@@ -355,8 +375,8 @@ def expand_gen(T, p: Params, cam: Optional[int], face: int, prev_value: int,
 def expand(emu, state: SaveState, prev_value: int, prev_world: Optional[int], prev_mag: float) -> list[Eval]:
     """Generate and score the candidates of one node in this process. Returns every
     distinct evaluation."""
-    ctx = _CTX
-    assert ctx is not None and ctx.emu is emu, "call setup() in this process first"
+    ctx = _ctx()
+    assert ctx.emu is emu, "call setup() in this process first"
     emu.load_state(state)
     cache = NodeCache()
     gen = expand_gen(ctx.table, ctx.p, ctx.g.camera_yaw, ctx.g.face_yaw, prev_value, prev_world,
@@ -387,8 +407,16 @@ class StateArena:
 
             if name is None:
                 self.shm = shared_memory.SharedMemory(create=True, size=n_slots * slot_size)
-            else:
+            elif sys.version_info >= (3, 13):
+                # the creator owns the segment: attach without registering it with
+                # this process's resource tracker, which would unlink it on exit
                 self.shm = shared_memory.SharedMemory(name=name, track=False)
+            else:
+                # Python < 3.13 has no track=: attach, then undo the registration
+                from multiprocessing import resource_tracker
+
+                self.shm = shared_memory.SharedMemory(name=name)
+                resource_tracker.unregister(self.shm._name, "shared_memory")  # type: ignore[attr-defined]
             self.buf = np.ndarray((n_slots * slot_size,), dtype=np.uint8, buffer=self.shm.buf)
         else:
             self.buf = np.empty(n_slots * slot_size, dtype=np.uint8)
@@ -421,32 +449,34 @@ class StateArena:
 def attach_arena(emu, spec, md5: str) -> None:
     """Worker side: attach this process's context to the coordinator's state arena."""
     n, size, name = spec
-    _CTX.arena = StateArena(n, size, name=name)
-    _CTX.arena.md5 = md5
+    arena = StateArena(n, size, name=name)
+    arena.md5 = md5
+    _ctx().arena = arena
 
 
 def node_info(emu, handle):
     """(camera yaw, facing yaw) of a stored state."""
-    emu.load_state(_CTX.arena.state(handle))
-    return _CTX.g.camera_yaw, _CTX.g.face_yaw
+    ctx = _ctx()
+    emu.load_state(_arena().state(handle))
+    return ctx.g.camera_yaw, ctx.g.face_yaw
 
 
 def eval_batch(emu, handle, values: list[int], hist: Optional[Hist] = None,
                below: tuple = (math.inf, math.inf)) -> list[Eval]:
     """Evaluate raw inputs from the stored state ``handle`` = (slot, counters)."""
-    ctx = _CTX
-    state = ctx.arena.state(handle)
+    ctx = _ctx()
+    state = _arena().state(handle)
     return [_evaluate(ctx, state, Input.from_value(v), hist, below) for v in values]
 
 
 def materialize_slot(emu, handle, inp_value: int, out_slot: int):
     """Step the stored state by one poll into ``out_slot``. Returns the child's
     handle, camera yaw and facing yaw."""
-    ctx = _CTX
-    emu.load_state(ctx.arena.state(handle))
+    ctx, arena = _ctx(), _arena()
+    emu.load_state(arena.state(handle))
     emu.set_input(inp_value)
     emu.advance_poll()
-    out = emu.save_state(into=SaveState(ctx.arena.view(out_slot), ()))
+    out = emu.save_state(into=SaveState(arena.view(out_slot), ()))
     return (out_slot, out.counters), ctx.g.camera_yaw, ctx.g.face_yaw
 
 
@@ -517,9 +547,9 @@ class LocalRunner:
     def __init__(self, emu, kind: str, targets: dict, params: Params, start: SaveState):
         self.emu = emu
         setup(emu, kind, targets, params, start)
-        _CTX.arena = StateArena(2 * params.beam + 1, start.nbytes)
-        self.arena = _CTX.arena
-        self.table = _CTX.table
+        ctx = _ctx()
+        self.arena = ctx.arena = StateArena(2 * params.beam + 1, start.nbytes)
+        self.table = ctx.table
 
     def put(self, slot: int, state: SaveState):
         handle = self.arena.put(slot, state)
@@ -555,6 +585,7 @@ class PoolRunner(LocalRunner):
         pool.broadcast(attach_arena, self.arena.spec(), start.rom_md5)
         # every process has it mapped now: remove the name, so the memory is freed
         # when the processes exit, even if they are killed
+        assert self.arena.shm is not None             # created with shared=True
         self.arena.shm.unlink()
         self.table = StickTable(pool.workers[0].run(_table_data))
 
@@ -573,7 +604,7 @@ class PoolRunner(LocalRunner):
 
 
 def _table_data(emu) -> np.ndarray:
-    return _CTX.table.tab
+    return _ctx().table.tab
 
 
 def run(runner, start: SaveState, start_hash: int, n_polls: int, params: Params,
@@ -605,7 +636,8 @@ def run(runner, start: SaveState, start_hash: int, n_polls: int, params: Params,
                                 e.world_yaw, e.mag, depth)
                     children[e.hash] = (key, node, e)
         ranked = sorted(children.values(), key=lambda t: (t[0], _complexity(t[2].inp)))
-        keep, per_bucket = [], {}
+        keep: list[tuple[float, Node, Eval]] = []
+        per_bucket: dict[int, int] = {}
         for t in ranked:
             if params.beam_tau is not None and len(keep) >= params.beam_min \
                     and t[0] > ranked[0][0] + params.beam_tau:
@@ -617,13 +649,18 @@ def run(runner, start: SaveState, start_hash: int, n_polls: int, params: Params,
             keep.append(t)
             if len(keep) == params.beam:
                 break
-        futs = [runner.materialize(t[1].parent.state, t[1].inp, free.pop()) for t in keep]
+        futs = []
+        for t in keep:
+            par = t[1].parent
+            assert par is not None                    # every child has one
+            futs.append(runner.materialize(par.state, t[1].inp, free.pop()))
         new_beam = []
-        for (key, node, e), f in zip(keep, futs):
+        for (_key, node, _e), f in zip(keep, futs):
             node.state, node.cam, node.face = f.result()
             new_beam.append(node)
         # parents' states are no longer needed
         for n in beam:
+            assert n.state is not None                # every beam node holds a slot
             free.append(n.state[0])
             n.state = None
         beam = new_beam

@@ -147,14 +147,14 @@ def load_thumbnails(video: "str | Path", geom: Geometry, cache_dir: "str | Path 
     if path.exists():
         with np.load(path) as z:
             return z["pts"], z["small"]
-    pts, small = [], []
+    pts_l, small_l = [], []
     for i, t, fr in iter_frames(video):
-        pts.append(t)
-        small.append(geom.to_emu(fr))
+        pts_l.append(t)
+        small_l.append(geom.to_emu(fr))
         if progress and i % 500 == 0:
             progress(i)
-    pts = np.array(pts)
-    small = np.stack(small).astype(np.float32) if small else np.zeros((0, FEAT_H, FEAT_W, 3), np.float32)
+    pts = np.array(pts_l)
+    small = np.stack(small_l).astype(np.float32) if small_l else np.zeros((0, FEAT_H, FEAT_W, 3), np.float32)
     cache_dir.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.stem + ".tmp.npz")
     np.savez(tmp, pts=pts, small=small, geom=np.array([geom.x, geom.y, geom.w, geom.h]))

@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:  # pragma: no cover
     from .emulator import Emulator
@@ -114,7 +114,7 @@ class SM64:
         ram = getattr(emu_or_ram, "rdram", emu_or_ram)
         if ram is None:
             raise ValueError("emulator has no RDRAM yet (load a ROM first)")
-        self.ram = ram
+        self.ram: "RDRAM" = cast("RDRAM", ram)
         info = getattr(emu_or_ram, "rom_info", None)
         if check_version and info is not None:
             from .rom import SM64_MD5

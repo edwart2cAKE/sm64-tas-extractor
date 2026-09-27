@@ -65,13 +65,13 @@ def overlay_video(src: "str | Path", dst: "str | Path", first_vi: int, poll_vis:
     dropped frames at the VIs in ``drops`` and duplicated frames at ``dups``.
     ``poll_vis[i]`` is the VI after poll i, which read ``inputs[i]``."""
     drops, dups = set(int(v) for v in drops), set(int(v) for v in dups)
-    poll_vis = np.asarray(poll_vis)
+    pvis = np.asarray(poll_vis)
     prev = None
     n_in = n_out = 0
     with VideoWriter(dst) as w:
         for k, _, img in iter_frames(src):
             vi = first_vi + k
-            i = int(np.searchsorted(poll_vis, vi, side="right")) - 1
+            i = int(np.searchsorted(pvis, vi, side="right")) - 1
             inp = Input.from_value(int(inputs[i])) if i >= 0 else Input()
             frame = draw_overlays(img, vi, inp)
             n_in += 1

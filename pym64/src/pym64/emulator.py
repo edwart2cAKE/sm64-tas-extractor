@@ -8,17 +8,16 @@ import shutil
 import struct
 import tempfile
 import threading
-import time
 import zlib
 from ctypes import byref, c_int, c_size_t, c_void_p
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Iterable, Optional, Sequence
+from typing import Callable, Iterable, Optional
 
 import numpy as np
 
 from . import _lib
-from ._lib import Counters, M64Error, check
+from ._lib import Counters, check
 from .inputs import Input, InputLike, to_value
 from .m64 import Movie, make_movie
 from .memory import RDRAM
@@ -190,8 +189,8 @@ class Emulator:
         self._plugins: list[tuple[int, ctypes.CDLL, str]] = []
         self._rom_loaded = False
         self._keep: list = []  # ctypes objects that must outlive the core
-        self._queue_buf = None
-        self._poll_cb = None
+        self._queue_buf: Optional[np.ndarray] = None
+        self._poll_cb: Optional[Callable] = None
         self._screen_buf: Optional[np.ndarray] = None
         self._screen_size: Optional[tuple[int, int]] = None
         self._power_on: Optional[SaveState] = None
@@ -558,29 +557,34 @@ class Emulator:
         and all ports are set to neutral."""
         if not hard:
             raise NotImplementedError("soft reset is not implemented")
-        self.load_state(self._power_on)
+        self.load_state(self.power_on_state)
         self.clear_queue()
         for p in range(4):
             self.hook.pym64_set_input(p, 0)
 
     @property
     def power_on_state(self) -> SaveState:
+        if self._power_on is None:
+            raise EmulatorError("no power-on state yet (load a ROM first)")
         return self._power_on
+
+    def _ram(self) -> RDRAM:
+        self._require_running()
+        if self.rdram is None:
+            raise EmulatorError("no RDRAM yet (load a ROM first)")
+        return self.rdram
 
     # ------------------------------------------------------------------ memory shortcuts
     def read_rdram(self, addr: int, size: int) -> bytes:
         """``size`` bytes at ``addr`` in N64 (big-endian) byte order. See :class:`~pym64.memory.RDRAM`."""
-        self._require_running()
-        return self.rdram.read(addr, size)
+        return self._ram().read(addr, size)
 
     def write_rdram(self, addr: int, data: bytes) -> None:
-        self._require_running()
-        self.rdram.write(addr, data)
+        self._ram().write(addr, data)
 
     def rdram_view(self) -> memoryview:
         """Zero-copy view of raw RDRAM (host-endian 32-bit words), e.g. for hashing."""
-        self._require_running()
-        return self.rdram.view()
+        return self._ram().view()
 
     # ------------------------------------------------------------------ video
     def screen_size(self) -> tuple[int, int]:

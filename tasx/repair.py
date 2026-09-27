@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 import numpy as np
@@ -107,15 +107,15 @@ def _play(ctx, intents: list, extra: int):
 
 def score_intents(emu, handle, intents: list, extra: int):
     """Worker task: distances (None where there is no target) and the raw inputs."""
-    ctx = S._CTX
-    emu.load_state(ctx.arena.state(handle))
+    ctx = S._ctx()
+    emu.load_state(S._arena().state(handle))
     return _play(ctx, intents, extra)
 
 
 def score_raws(emu, handle, raws: list[int]):
     """Worker task: play raw inputs; returns (distances, intents)."""
-    ctx = S._CTX
-    emu.load_state(ctx.arena.state(handle))
+    ctx = S._ctx()
+    emu.load_state(S._arena().state(handle))
     g, T = ctx.g, ctx.table
     ds, intents = [], []
     for v in raws:
@@ -131,7 +131,7 @@ def score_raws(emu, handle, raws: list[int]):
 
 
 def _level(mag: float) -> float:
-    return min(MAG_LEVELS, key=lambda l: abs(l - mag)) if mag > 0 else 0.0
+    return min(MAG_LEVELS, key=lambda lvl: abs(lvl - mag)) if mag > 0 else 0.0
 
 
 def total(ds) -> float:
@@ -277,7 +277,8 @@ def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S
     rng = np.random.default_rng(rp.seed)
     hasher = GameplayHasher(emu.rdram, timing=False)
     committed: list[int] = []
-    logs, repairs = [], []
+    logs: list[S.StepLog] = []
+    repairs: list[RepairLog] = []
     evals = 0
     last_repair_end, floor = -10 ** 9, 0
 
@@ -291,11 +292,11 @@ def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S
     while len(committed) < n_polls:
         pos = len(committed)
         seg_state, seg_hash = state_after(pos)
-        stopped = []
+        stopped: list[int] = []
 
-        def stop(res, pos=pos, stopped=stopped):
+        def stop(res, pos=pos, stopped=stopped, last_end=last_repair_end):
             d = len(res.log)
-            if len(repairs) >= rp.max_repairs or d < rp.window or pos + d - last_repair_end < rp.cooldown:
+            if len(repairs) >= rp.max_repairs or d < rp.window or pos + d - last_end < rp.cooldown:
                 return False
             recent = [s.best_d0 for s in res.log[-rp.window:]]
             if np.nanmean(recent) > rp.threshold:

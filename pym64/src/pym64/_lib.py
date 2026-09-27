@@ -63,7 +63,7 @@ class Counters(Structure):
     ]
 
     def as_tuple(self) -> tuple[int, ...]:
-        return tuple(getattr(self, n) for n, _ in self._fields_)
+        return tuple(getattr(self, f[0]) for f in self._fields_)
 
     @classmethod
     def from_tuple(cls, t) -> "Counters":
@@ -178,6 +178,7 @@ def set_config(lib: ctypes.CDLL, section: str, name: str, value) -> None:
     """Set a Mupen64Plus configuration parameter, inferring its type."""
     handle = c_void_p()
     check(f"ConfigOpenSection({section})", lib.ConfigOpenSection(section.encode(), byref(handle)))
+    v: ctypes._SimpleCData | ctypes.Array   # c_int, c_float or a char buffer
     if isinstance(value, bool):
         v = c_int(int(value))
         t = M64TYPE_BOOL

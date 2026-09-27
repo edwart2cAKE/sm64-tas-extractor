@@ -154,6 +154,25 @@ def cmd_overlay(args) -> None:
           f"dropped VIs {m['dropped_vis']}, duplicated VIs {m['duplicated_vis']}")
 
 
+def cmd_preflight(args) -> None:
+    import json
+
+    from pym64 import Emulator
+
+    from .. import groundtruth as G
+    from .preflight import format_report, report_dict, run_preflight
+
+    video = Path(args.video)
+    with Emulator(_rom(args), video=args.search_plugin) as emu:
+        start, _ = G.start_state(emu, Path(args.start_cache))
+        rep = run_preflight(video, emu, start, args.mode, args.out)
+    print(format_report(rep))
+    if args.json:
+        Path(args.json).write_text(json.dumps(report_dict(rep), indent=1))
+    if rep.verdict == "NO-GO":
+        sys.exit(1)
+
+
 def video_search_targets(args, run_dir: Path, gt: dict, n: int, lookahead: int) -> dict:
     """``tasx search --video``: targets from the calibrated video instead of ``gt.npz``."""
     from ..align.calibrate import Calibration, targets_from_video
@@ -187,6 +206,16 @@ def add_commands(sub) -> None:
                    help="graphics plugin that renders the source video (PLAN.md 10.2 rung 5: "
                         "differs from --search-plugin on tasx search)")
     p.set_defaults(fn=cmd_render_gt)
+    p = sub.add_parser("preflight", help="analyse a video before searching: timing, drops, overlays, "
+                       "calibration confidence, rendering floor; saves the calibration")
+    p.add_argument("video")
+    p.add_argument("--mode", default="auto", choices=["auto", "power-on", "state"],
+                   help="auto: power-on if the video starts at boot, else the start savestate")
+    p.add_argument("-o", "--out", help="calibration JSON to write (default: VIDEO.calib.json)")
+    p.add_argument("--json", help="also write the pre-flight report as JSON")
+    p.add_argument("--search-plugin", default="rice", choices=["rice", "glide64mk2"],
+                   help="graphics plugin the search will use")
+    p.set_defaults(fn=cmd_preflight)
     p = sub.add_parser("overlay", help="burn in a timer and input display, drop/duplicate frames "
                        "(PLAN.md 10.2 rung 6)")
     p.add_argument("video", help="lossless video from render-gt (its .json gives the VI layout)")

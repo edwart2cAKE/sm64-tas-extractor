@@ -41,31 +41,31 @@ def video_targets(tm: TimeMap, pts: np.ndarray, feats: np.ndarray, vi_min: Optio
     non-duplicate one; a missing VI ``v`` takes the frame at ``v + 1``.
 
     **Stale frames (60 fps).** SM64 shows each game frame on two consecutive VIs:
-    a "fresh" VI with the new picture, then a repeat. A frame on a fresh VI that
-    repeats its predecessor while the very next frame (VI ``v + 1``) differs
-    cannot be a real picture: it's a capture that repeated the previous frame.
-    That VI takes the frame at ``v + 1``, the second copy of the real picture.
+    a "fresh" VI with the new picture, then a repeat. An *isolated* frame on a
+    fresh VI that repeats its predecessor while the very next frame (VI
+    ``v + 1``) differs is a capture that repeated the previous frame. That VI
+    takes the frame at ``v + 1``, the second copy of the real picture. Runs of
+    the pattern come from SM64 itself and are left alone (:func:`isolated_stale`).
     Which VI parity is fresh comes from the data (:func:`fresh_parity`); it
     depends on the calibrated ``vi0``, since ``vi0 - 1`` is an equivalent offset
     that puts every poll on the repeat. A static scene repeats on both VIs, so
     the rule leaves it alone. At 30 fps there is no frame at ``v + 1``, so it
     never applies (a repeat there is indistinguishable from a static scene)."""
     vis = tm.vis(pts)
-    direct: dict[int, int] = {}
+    every: dict[int, int] = {}                 # VI -> frame over the whole video
     for k, v in enumerate(vis):
         v = int(v)
-        if (vi_min is not None and v < vi_min - 1) or (vi_max is not None and v > vi_max + 1):
-            continue
-        cur = direct.get(v)
+        cur = every.get(v)
         if cur is None or (dup is not None and dup[cur] and not dup[k]):
-            direct[v] = k
+            every[v] = k
+    direct = {v: k for v, k in every.items()
+              if not ((vi_min is not None and v < vi_min - 1) or (vi_max is not None and v > vi_max + 1))}
     idx = dict(direct)
-    fresh = fresh_parity(vis, dup)
-    if fresh is not None:
-        for v, k in direct.items():
-            nxt = direct.get(v + 1)
-            if v % 2 == fresh and dup[k] and nxt == k + 1 and not dup[nxt]:
-                idx[v] = nxt
+    # judged on the whole video, so a run of patterns crossing the window's edge
+    # doesn't look isolated at the edge
+    for v in isolated_stale(every, vis, dup):
+        if v in direct:
+            idx[v] = every[v] + 1
     for v, k in direct.items():
         if v - 1 not in direct:
             idx[v - 1] = k
@@ -91,6 +91,32 @@ def fresh_parity(vis: np.ndarray, dup: Optional[np.ndarray], min_gap: float = 0.
     if abs(rates[0] - rates[1]) <= min_gap:
         return None
     return 0 if rates[0] < rates[1] else 1
+
+
+def repeat_patterns(direct: dict[int, int], vis: np.ndarray, dup: Optional[np.ndarray]) -> list[int]:
+    """VIs on the fresh parity whose frame repeats its predecessor while the very
+    next frame (VI + 1) differs: "a repeat, then a new picture"."""
+    fresh = fresh_parity(vis, dup)
+    if fresh is None or dup is None:
+        return []
+    return sorted(v for v, k in direct.items()
+                  if v % 2 == fresh and dup[k] and direct.get(v + 1) == k + 1 and not dup[k + 1])
+
+
+def isolated_stale(direct: dict[int, int], vis: np.ndarray, dup: Optional[np.ndarray]) -> list[int]:
+    """The repeat patterns the stale-frame rule repairs: only isolated ones.
+
+    A stale capture is a one-off. SM64 itself produces *runs* of the pattern,
+    one every 2 VIs, and there the rule must not act:
+    * the pairing phase flips (after a lag frame): the pictures move to the other
+      parity, so every repeat on the usual parity matches;
+    * the picture lags its poll by a VI (seen in the level-entry transition):
+      the poll VI still shows the old picture, and "repairing" it would give it
+      the next one.
+    So a pattern counts only if the fresh VIs 2 before and 2 after are normal."""
+    pats = repeat_patterns(direct, vis, dup)
+    s = set(pats)
+    return [v for v in pats if v - 2 not in s and v + 2 not in s]
 
 
 def video_frame_for_vi(tm: TimeMap, pts: np.ndarray) -> dict[int, int]:

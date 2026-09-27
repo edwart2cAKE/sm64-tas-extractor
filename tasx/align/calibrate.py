@@ -198,7 +198,8 @@ def detect_bbox(frames: list[np.ndarray], thr: float = 24.0) -> tuple[float, flo
     pcol = mean[r0:r1].mean(axis=0)
     box = (_edge(pcol, c0, +1), _edge(prow, r0, +1), _edge(pcol, c1, -1), _edge(prow, r1, -1))
     # sharp (unscaled) edges come out within a few 1/100 px of an integer
-    return tuple(float(round(v)) if abs(v - round(v)) < 0.1 else v for v in box)
+    x0, y0, x1, y1 = (float(round(v)) if abs(v - round(v)) < 0.1 else v for v in box)
+    return x0, y0, x1, y1
 
 
 def _edge(p: np.ndarray, e: int, direction: int, inner: int = 6, reach: int = 4) -> float:
@@ -242,7 +243,9 @@ def refine_geometry_ecc(video_frame: np.ndarray, emu_frame: np.ndarray, geom: Ge
     ws, hs = max(1, round(W / f)), max(1, round(H / f))
     fx, fy = W / ws, H / hs
     vid = cv2.resize(video_frame, (ws, hs), interpolation=cv2.INTER_AREA)
-    gray = lambda im: cv2.cvtColor(np.ascontiguousarray(im), cv2.COLOR_RGB2GRAY).astype(np.float32)
+    def gray(im):
+        return cv2.cvtColor(np.ascontiguousarray(im), cv2.COLOR_RGB2GRAY).astype(np.float32)
+
     tmpl, inp = gray(emu_frame), gray(vid)
     warp = np.array([[geom.w / EMU_W / fx, 0, geom.x / fx],
                      [0, geom.h / EMU_H / fy, geom.y / fy]], np.float32)
@@ -372,7 +375,9 @@ def greedy_fit(emu, start: SaveState, targets: dict[int, np.ndarray], polls: int
     warm_up_renderer(emu, start)
     T = stick_table(emu.rdram)
     sc = Scorer("pixel", targets)
-    state, ds, frames = start, [], {}
+    state = start
+    ds: list[float] = []
+    frames: dict[int, np.ndarray] = {}
     for _ in range(polls):
         emu.load_state(state)
         cam = g.camera_yaw
@@ -448,15 +453,16 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
     costs = offset_costs(rel, feats, ref, decay=decay)
     if not costs:
         raise RuntimeError("video does not overlap the reference window")
-    top = []
+    top: list[tuple[float, int, int]] = []
     for c in costs:                       # distinct candidates (a 30 fps neighbour is equivalent)
         if all(abs(c[1] - t[1]) > 0 for t in top):
             top.append(c)
         if len(top) >= top_k:
             break
     log("coarse offsets (cost, vi0, overlap): " + ", ".join(f"({c:.4f}, {v}, {n})" for c, v, n in top))
+    scored: list[tuple[float, int, dict[int, np.ndarray], dict[int, float]]] = []
     if mode == "state":
-        scored = []
+        assert start is not None                      # checked when the reference was built
         for _, v0, _ in top:
             tm = TimeMap(v0, float(pts[0]))
             tg = video_targets(tm, pts, feats, vi_min=start.vi_count)
@@ -466,11 +472,10 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
         scored.sort(key=lambda t: t[0])
         best_cost, vi0, synced, best_per = scored[0]
     else:
-        scored = []
         for _, v0, _ in top:
             per = vi_costs(TimeMap(v0, float(pts[0])), pts, feats, ref)
-            c = float(np.mean(list(per.values()))) if per else float("inf")
-            scored.append((c, v0, None, per))
+            cost = float(np.mean(list(per.values()))) if per else float("inf")
+            scored.append((cost, v0, {}, per))           # synced frames: the reference itself, below
         scored.sort(key=lambda t: t[0])
         best_cost, vi0, _, best_per = scored[0]
         synced = ref_frames
@@ -515,7 +520,8 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
     keep = keep_from_boxes(boxes)
     if keep is not None:
         feats = features(small, None, keep)
-    efeat_of = lambda img: frame_features(img, keep)
+    def efeat_of(img):
+        return frame_features(img, keep)
 
     # 5. geometry refinement (ECC) on the synced frames with the most texture
     vmap = video_frame_for_vi(tm, pts)
