@@ -11,8 +11,8 @@ Flow (:func:`calibrate`):
    * ``mode="state"`` (the PoC): from the start savestate with neutral input
      for 24 VIs. Only the first frames are input-independent, so the early
      VIs weigh more.
-   * ``mode="power-on"``: from power-on with neutral input for 640 VIs (boot
-     logo and intro, which take no input).
+   * ``mode="power-on"``: from power-on with neutral input for 440 VIs (boot
+     logo, before the title screen can take START).
 4. **Time offset.** Every ``vi0`` is scored against the reference on coarse
    20x15 features (:func:`tasx.align.timemap.offset_costs`). In ``state`` mode
    the best few offsets are then re-scored by a small greedy input fit
@@ -60,6 +60,8 @@ EMU_VIEW = (0, 16, 639, 464)
 # ratio collapses toward 1 and t decides.
 AMBIGUOUS_T = 3.0
 CLEAR_RATIO = 3.0
+# power-on reference length: ends before the title screen can take START (~VI 470)
+POWER_ON_REF_VIS = 440
 # overlay mask proposal: a cell is an overlay cell when its gray differs from the
 # emulator by more than MASK_DIFF levels (0-255) in at least MASK_FRAC of the synced
 # frames; the proposal is refused when it covers more than MASK_MAX_AREA of the viewport
@@ -441,9 +443,12 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
         ref_frames = rollout_state(emu, start, ref_vis or 24)
         decay = 6.0
     elif mode == "power-on":
-        # the intro takes no input until the title screen (~VI 660; the PoC movie
-        # presses START at VI 662), so 640 VIs are input-independent
-        ref_frames = rollout_power_on(emu, ref_vis or 640)
+        # The reference must end before any input can matter. The title screen
+        # accepts START from about VI 470 (the 16-star TAS presses it there; the
+        # PoC movie waits until VI 662), after which a player's video and a
+        # neutral rollout diverge. So only the first POWER_ON_REF_VIS VIs: black,
+        # then the logo zoom (the informative part, about VI 100-300).
+        ref_frames = rollout_power_on(emu, ref_vis or POWER_ON_REF_VIS)
         decay = None
     else:
         raise ValueError(mode)

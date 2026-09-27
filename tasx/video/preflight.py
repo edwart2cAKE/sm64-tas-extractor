@@ -26,9 +26,16 @@ from ..observe import EMU_H, EMU_W, GRAY_WEIGHTS
 from .features import duplicates, load_thumbnails
 from .reader import iter_frames, probe, read_pts
 
-# rendering floor = calibration's synced distance (pixel distance, 80x60 features)
-FLOOR_SAME = 0.1        # rungs 1-4 and 6 (same plugin, up to H.264 CRF 28): <= 0.04
-FLOOR_VALIDATED = 1.0   # rung 5 (glide64mk2 vs Rice, power-on): 0.66
+# rendering floor = calibration's synced distance (pixel distance, 80x60 features),
+# measured on the calibration's own reference, so the thresholds depend on the mode.
+# power-on: the boot logo (the first 440 VIs, calibrate.POWER_ON_REF_VIS)
+FLOOR_SAME_POWER_ON = 0.03       # rungs 1, 4 (lead-in, CRF 28), 6: <= 0.014
+FLOOR_VALIDATED_POWER_ON = 0.1   # rung 5 (glide64mk2 vs Rice): 0.074
+# state: the greedy input fit from the start savestate
+FLOOR_SAME_STATE = 0.1           # rungs 1-4: <= 0.04; no other-plugin rung validated here
+# power-on is chosen when the intro is clearly there: offset not ambiguous and the
+# logo not wildly off (a mid-game video can't be aligned with the logo at all)
+POWER_ON_ACCEPT = 10.0
 MASK_AREA_VALIDATED = 0.08   # rung 6: one 8.0% box (timer + input display)
 SCALE_VALIDATED = 2.25       # rung 4: 1440x1080 / 1920x1080 pillarboxed (2.25x)
 VFR_TOLERANCE = 0.05         # share of irregular frame intervals still counted as constant rate
@@ -151,7 +158,8 @@ def choose_calibration(video: Path, emu, start, mode: str) -> tuple[Optional[Cal
             return None, mode, str(e)
     try:
         cal = _calibrate(video, emu, start, "power-on")
-        if not cal.ambiguous and cal.align_cost <= FLOOR_VALIDATED:
+        # judged on offset confidence; a high floor is reported, not a reason to switch mode
+        if not cal.ambiguous and cal.align_cost <= POWER_ON_ACCEPT:
             return cal, "power-on", "the video starts at power-on"
     except RuntimeError:
         pass
@@ -172,16 +180,19 @@ def analyse_calibration(video: Path, cal: Calibration, mode: str, rep: Report) -
     else:
         rep.add("time offset", f"vi0 {cal.vi0} (paired t {cal.align_t:.1f}, ratio x{cal.align_margin:.1f})", "ok")
     f = cal.align_cost
-    if f <= FLOOR_SAME:
+    same = FLOOR_SAME_POWER_ON if mode == "power-on" else FLOOR_SAME_STATE
+    other = FLOOR_VALIDATED_POWER_ON if mode == "power-on" else FLOOR_SAME_STATE
+    if f <= same:
         st, note = "ok", "matches this emulator setup (validated: rungs 1-4, 6)"
-    elif f <= FLOOR_VALIDATED:
+    elif f <= other:
         st, note = "caution", ("renders differently from this emulator, like another graphics plugin "
                                "(validated: rung 5 recovered every action and button, position within "
                                "~1 unit over 45 polls, with a ~1 degree stick ambiguity)")
     else:
-        st, note = "untested", "further from this emulator than anything tested (rung 5: 0.66)"
-    if mode == "state":
-        note += "; in state mode this is measured on an approximate reference"
+        st, note = "untested", (f"further from this emulator than anything tested "
+                                f"(validated up to {other} in {mode} mode)")
+    note += ("; measured on the boot logo, which understates gameplay differences" if mode == "power-on"
+             else "; in state mode this is measured on an approximate reference")
     rep.add("rendering floor", f"synced distance {f:.3f}", st, note)
     if cal.mask_boxes:
         keep = cal.keep()

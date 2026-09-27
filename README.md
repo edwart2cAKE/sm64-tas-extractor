@@ -118,8 +118,12 @@ report, and ends with a verdict:
 
 Thresholds come only from measured rungs, and each check says which one
 (`tasx/video/preflight.py`):
-- **Rendering floor:** ≤ 0.1 means same setup (rungs 1–4 and 6: ≤ 0.04).
-  ≤ 1.0 means another-plugin-like (rung 5: 0.66).
+- **Rendering floor,** judged per mode, since each mode measures it on
+  different frames:
+  - power-on, on the boot logo: ≤ 0.03 means same setup (worst 0.014),
+    ≤ 0.1 means another-plugin-like (rung 5: 0.074);
+  - state mode: ≤ 0.1 means same setup (≤ 0.04).
+  The logo understates gameplay differences (see rung 7).
 - **Overlay mask area:** up to 8% (rung 6).
 - **Scale:** up to ×2.25 (rung 4).
 - **Search-time estimate:** uses 3.3–22.3 s/poll at 12 workers. 3.3 is the
@@ -131,11 +135,12 @@ On the ladder's own videos:
 
 | video | verdict | deciding checks |
 |---|---|---|
-| clean power-on (`gt60_poweron.mkv`) | GO | vi0 1, t 11.6, floor 0.000 |
+| clean power-on (`gt60_poweron.mkv`) | GO | vi0 1, t 6.5, floor 0.000 |
 | rung 6 (`r6_overlay_dropdup.mkv`) | GO | 3 drops, 8.0% mask, floor 0.000 |
-| rung 5, power-on (`gt60_poweron_glide.mkv`) | GO WITH CAUTION | floor 0.657 |
+| rung 5, power-on (`gt60_poweron_glide.mkv`) | GO WITH CAUTION | floor 0.074 (logo) |
 | rung 5, mid-game (`gt60_glide.mkv`) | UNTESTED | offset tied with [3790, 3791] (t 0.2), floor 3.4 |
 | rung 2 (`r2_30odd.mkv`), rung 4 (`r4_pillar1080_30odd_crf28.mp4`) | GO WITH CAUTION | overlays not checkable in `state` mode |
+| rung 7, a real TASVideos encode (`encode_16star.mp4`) | UNTESTED | vi0 −109, t 3.6, floor 2.43 (logo) |
 
 About repeat patterns ("a repeat on a picture VI, then a new picture"):
 - **Isolated patterns are stale captures.** The pre-flight reports them as
@@ -860,6 +865,146 @@ What the runs show:
 - **Open:** repeats in 30 fps and VFR videos (encoders that drop SM64's
   natural repeats), where a stale frame looks like a static scene. PLAN.md
   suggests down-weighting there; not done.
+
+### Rung 7: a real TASVideos encode (2026-09-27)
+
+**The data**, downloaded from TASVideos and archive.org into `runs/rung7/`
+(not committed):
+- **Publication** [6943M](https://tasvideos.org/6943M), "16 stars": 13:28,
+  recorded on Mupen64-rr 8 with the glN64 video plugin, on the US ROM (header
+  CRC matches `SUPER MARIO 64`, CRC1 0x635A2BFF).
+- **Its archive.org encode:** 640×480, a constant 30.000 fps, H.264.
+- **Why not the shortest publication:** that's 1 Key (4490M), but it's
+  recorded on the **Japanese** ROM, as are All Trees and the JP-only speed
+  routes. Only the US ROM is available here, and the RAM map is US-only.
+- **Two properties of this encode:**
+  - A TASVideos branding card at 0:00–0:01, black until 0:03, then the boot
+    logo.
+  - Two TAS-info text blocks in the top right during Bowser in the Dark World
+    (~1:18–1:22 credits, ~1:24–1:27 "This is a tool-assisted recording").
+    These are transient overlays. Masks only cover what's visible in the
+    intro, so time-ranged masks remain open; no evaluated window overlaps them.
+
+**1. The published movie desyncs, and one poll fixes it.**
+- Replayed as published, the TAS's first input (Start at sample 117) lands a
+  poll too early. Here the title screen ignores it and the attract-mode demo
+  runs; the run ends with 0 stars.
+- `CountPerOp` isn't the cause. 1, 2 (the default) and 3 end at 46,796,
+  47,340 and 49,617 VIs against the header's 48,504, all still desynced.
+- **Inserting one neutral sample before the first input makes the whole
+  movie sync:** 16 stars, ending at VI 48,547 (header 48,504).
+- Only k = +1 works: +2 and +3 get past the title but desync later at 10
+  stars.
+- The resynced movie, `runs/rung7/6943M_resynced_m64p.m64`, is the rung-7
+  ground truth: the TAS's actual trajectory on this emulator.
+
+**2. Power-on calibration needed a shorter reference.**
+- The reference was 640 neutral-input VIs, assuming the intro takes no input
+  until ~VI 660, as in the PoC's own movie.
+- A TAS presses Start the moment the title screen allows it, ~VI 470. After
+  that the encode shows a white wipe while the reference shows the Mario
+  head.
+- The reference is now 440 VIs (`calibrate.POWER_ON_REF_VIS`: black plus the
+  logo zoom). For the encode that took calibration from ambiguous
+  (vi0 −109, t 0.3, floor 22.8, ECC failed) to **vi0 −109, t 3.6, ECC cc
+  0.996, logo floor 2.43**.
+- **Regression:** the four earlier power-on videos keep the same vi0,
+  geometry and mask, with t ≈ 6.5 (from ~11).
+- **Side effect:** the logo alone separates plugins less than the Mario head
+  did (glide: 0.657 → 0.074). The pre-flight's power-on floor thresholds were
+  re-derived: same setup ≤ 0.03, like another plugin ≤ 0.1. They rest on
+  those two measured points and are measured on the logo, which understates
+  gameplay differences.
+- **Pre-flight verdict for the encode: UNTESTED** (logo floor 2.43).
+
+**3. The two emulators' timelines drift.**
+- Mupen64-rr and this emulator lag differently, so after the intro the same VI
+  doesn't show the same game moment. Comparing at equal VI gives distances of
+  ~50.
+- A per-window offset search against the resynced replay finds a
+  **piecewise-constant** offset: δ = −20 VIs from the menus through the castle
+  grounds, then −28 (entering the castle), −35 and −37. It steps at lag
+  events, which is drift, not a desync.
+- PLAN.md 2.4's automatic local offset search isn't built. The window below
+  uses the measured δ (**oracle alignment**).
+
+**4. The window:** castle-grounds gameplay, polls 1646–1800 of the resynced
+movie. It runs from Mario gaining control, at the same spot as the PoC's
+start, to the castle door. Long jumps, dives and rollouts; δ = −20 is stable
+across 20-poll sub-windows.
+
+**5. Real footage has a much higher floor**, encode vs this emulator's own
+frames of the true trajectory:
+
+| | gameplay distance |
+|---|---|
+| geometry from the logo calibration | 15.65 |
+| geometry refit on gameplay frames (x +2.5, width 632.7, not 639) | **9.55** (window mean 6.8, poll 0–40: 4–6) |
+| + colour fit | 9.59 |
+
+- **Calibration misses ~40%:** the logo is centred and symmetric, so it can't
+  pin horizontal scale. The window uses the gameplay-refit geometry, which
+  is also oracle.
+- **What's left is rendering plus encoding** (glN64 vs Rice, H.264). That's
+  ~4× rung 5's gameplay floor, and ~28% of one poll of motion (24.1),
+  against ~10% in rung 5.
+
+Near-miss test on the window (`runs/rung7/discrim_window.py`, 223 pairs):
+
+| near miss | true input wins vs this emulator's frames | vs the real encode |
+|---|---|---|
+| overall | 100% | **74.4%** |
+| A toggled | 100% | 100% |
+| held previous input one poll too long | 100% | 82.4% |
+| stick yaw ±1024 (~5.6°) | 100% | 83–85% |
+| stick yaw ±256 (~1.4°) | 100% | 51–66% |
+
+**6. Search, polls 1646–1800, pixel scorer**, oracle alignment and geometry,
+beam 8, 12 workers:
+
+| run | follows the TAS through (same actions, position error ≤ 13) | Mario/camera exactly equal | position error over the window (max / mean) |
+|---|---|---|---|
+| A. default candidates | poll 20 (13%) | 0.6% (facing ~2° off from poll 1) | 7,576 / 2,515 |
+| B. no C-button (camera) candidates, `--no-c-buttons` | poll 42 (27%) | 0.6% | 6,952 / 2,084 |
+
+In run A, polls 1–18 follow the motion. The jump presses at polls 2–7 are
+exact, but Mario's facing is off by 414 units (~2.3°) from poll 1: the yaw
+resolution limit above. At poll 19 the search picks **C-Left plus a reversed
+stick**: a camera move can change the whole picture enough to "explain" a
+mismatch its slightly-off state can't. It then misses the TAS's dive (B) and
+rollout (B+A) at polls 21–22, and the trajectory is lost. The target frames
+there are fine (floor 5), so this is a search failure, not a bad target.
+Without camera candidates (B), the search follows the TAS twice as far:
+- It gets the dive and rollout at polls 21–22 exactly, and every action
+  matches through poll 42, with position error 3–13 units.
+- At poll 43 it misses the Z press that starts a long jump, presses a plain
+  jump instead, and the trajectory is lost.
+- So the camera press was one route to failure, not the root cause.
+
+The root cause is the stick-direction error that starts at poll 1 and keeps
+growing, which this floor can't resolve. It leaves the search in a state that
+can't reproduce the next frames exactly, and later decisive inputs (dive, long
+jump) are then judged from that inexact state. Nothing pulls it back: repair's
+desync threshold is on the RAM scale, and there is no pixel-scale equivalent
+yet.
+
+**Rung-7 findings:**
+1. Mupen64-rr movies can be made to replay here, in this case with a
+   one-poll edit at the title screen.
+2. Real encodes drift against this emulator's timeline, so the time map needs
+   a local offset (PLAN.md 2.4).
+3. The boot logo is too weak a reference for geometry and floor. Real footage
+   needs calibration on gameplay.
+4. At a real encode's floor, fine stick direction isn't resolvable, and
+   without a pixel-scale desync detector the search doesn't recover once it
+   drifts.
+
+Open items, in order:
+- a pixel-scale repair threshold (repair's 0.5 is on the RAM scale);
+- local δ search;
+- gameplay-based geometry calibration;
+- finer perception around Mario (PLAN.md 3.4);
+- time-ranged overlay masks.
 
 ### Testing note
 

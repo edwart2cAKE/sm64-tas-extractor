@@ -75,7 +75,8 @@ def cmd_search(args) -> None:
         targets = video_search_targets(args, run_dir, gt, n, args.lookahead)
     params = Params(beam=args.beam, lookahead=args.lookahead, joint_margin=args.joint_margin,
                     extras_margin=None if args.extras_margin < 0 else args.extras_margin,
-                    look_margin=args.look_margin, beam_tau=args.beam_tau, beam_min=args.beam_min)
+                    look_margin=args.look_margin, beam_tau=args.beam_tau, beam_min=args.beam_min,
+                    press_c=not args.no_c_buttons)
     rom = _rom(args)
 
     emu = Emulator(rom, video=args.search_plugin)
@@ -183,6 +184,8 @@ def main(argv=None) -> None:
     p.add_argument("--repair-back", type=int, default=20)
     p.add_argument("--repair-beyond", type=int, default=10)
     p.add_argument("--no-cma", action="store_true", help="repair level 1 only")
+    p.add_argument("--no-c-buttons", action="store_true",
+                   help="don't try C-button (camera) presses as candidates")
     p.add_argument("--start-poll", type=int, default=0,
                    help="start from the ground-truth state after this many polls")
     p.add_argument("--out", help="result directory (default: RUN/result_<scorer>)")
