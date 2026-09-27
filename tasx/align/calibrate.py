@@ -37,8 +37,9 @@ import numpy as np
 from pym64 import Input, SaveState
 from pym64.sm64 import SM64
 
-from ..observe import (EMU_H, EMU_W, Scorer, downscale, features_from_small, frame_features,
-                       pixel_distance, warm_up_renderer)
+from ..observe import (EMU_H, EMU_W, FEAT_H, FEAT_W, GRAY_WEIGHTS, VIEW_BOTTOM, VIEW_TOP, Scorer,
+                       Targets, downscale, features_from_small, frame_features, pixel_distance,
+                       warm_up_renderer)
 from ..sm64.stick import stick_table
 from ..video.features import (ColorModel, Geometry, _cv2, duplicates, features,
                               load_thumbnails)
@@ -59,6 +60,69 @@ EMU_VIEW = (0, 16, 639, 464)
 # ratio collapses toward 1 and t decides.
 AMBIGUOUS_T = 3.0
 CLEAR_RATIO = 3.0
+# overlay mask proposal: a cell is an overlay cell when its gray differs from the
+# emulator by more than MASK_DIFF levels (0-255) in at least MASK_FRAC of the synced
+# frames; the proposal is refused when it covers more than MASK_MAX_AREA of the viewport
+MASK_DIFF = 24.0
+MASK_FRAC = 0.5
+MASK_MAX_AREA = 0.25
+
+
+def keep_from_boxes(boxes) -> Optional[np.ndarray]:
+    """(60, 80) bool keep-mask (False inside the boxes), or None without boxes."""
+    if not boxes:
+        return None
+    keep = np.ones((FEAT_H, FEAT_W), bool)
+    for r0, c0, r1, c1 in boxes:
+        keep[r0:r1, c0:c1] = False
+    return keep
+
+
+def propose_mask(vsmall: list[np.ndarray], esmall: list[np.ndarray], merge: int = 2) -> tuple[list, float]:
+    """Overlay boxes from synced (video, emulator) 80x60 RGB thumbnail pairs.
+
+    Cells whose gray differs by more than MASK_DIFF in at least MASK_FRAC of the
+    pairs are candidates. The candidate map is dilated by ``merge`` cells before
+    grouping into 8-connected components, so the pieces of one widget (an input
+    display's stick circle and its thin, weakly differing button letters) fuse
+    into one component; each component with 2+ candidate cells becomes its
+    bounding box (already padded by ``merge``). Boxes, not the differing cells,
+    because the synced frames (the power-on intro) take no input: an input
+    display is static there, and the cells a moving stick dot or a lit button
+    covers later in gameplay never differed. Returns (boxes, fraction of the
+    viewport they cover)."""
+    cv2 = _cv2()
+    if not vsmall:
+        return [], 0.0
+    v = np.stack(vsmall) @ GRAY_WEIGHTS
+    e = np.stack(esmall) @ GRAY_WEIGHTS
+    frac = (np.abs(v - e) > MASK_DIFF).mean(axis=0)
+    cand = np.zeros((FEAT_H, FEAT_W), np.uint8)
+    cand[VIEW_TOP:VIEW_BOTTOM] = frac[VIEW_TOP:VIEW_BOTTOM] >= MASK_FRAC
+    grown = cv2.dilate(cand, np.ones((2 * merge + 1, 2 * merge + 1), np.uint8))
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(grown, connectivity=8)
+    boxes = []
+    for i in range(1, n):
+        if int(cand[labels == i].sum()) < 2:
+            continue                        # a single stray cell: noise, not an overlay
+        x, y, w, h, _ = (int(t) for t in stats[i])
+        boxes.append([max(VIEW_TOP, y), x, min(VIEW_BOTTOM, y + h), x + w])
+    keep = keep_from_boxes(boxes)
+    area = 0.0 if keep is None else float((~keep[VIEW_TOP:VIEW_BOTTOM]).mean())
+    return boxes, area
+
+
+def boxes_from_video_rects(rects, geom: Geometry) -> list:
+    """``x,y,w,h`` rectangles in video pixels -> feature-cell boxes (covering)."""
+    out = []
+    sx, sy = geom.w / EMU_W, geom.h / EMU_H
+    cw, ch = EMU_W / FEAT_W, EMU_H / FEAT_H
+    for x, y, w, h in rects:
+        ex0, ey0 = (x - geom.x) / sx, (y - geom.y) / sy
+        ex1, ey1 = (x + w - geom.x) / sx, (y + h - geom.y) / sy
+        out.append([max(0, int(np.floor(ey0 / ch))), max(0, int(np.floor(ex0 / cw))),
+                    min(FEAT_H, int(np.ceil(ey1 / ch))), min(FEAT_W, int(np.ceil(ex1 / cw)))])
+    return out
 
 
 @dataclass
@@ -88,6 +152,12 @@ class Calibration:
     duplicates: int = 0
     bbox: list = field(default_factory=list)
     notes: list = field(default_factory=list)
+    # burned-in overlays to ignore: [row0, col0, row1, col1] boxes (end exclusive)
+    # in 80x60 feature cells, see propose_mask()
+    mask_boxes: list = field(default_factory=list)
+
+    def keep(self) -> Optional[np.ndarray]:
+        return keep_from_boxes(self.mask_boxes)
 
     def timemap(self) -> TimeMap:
         return TimeMap(self.vi0, self.t0, self.rate)
@@ -163,7 +233,7 @@ def geometry_from_bbox(bbox, view=EMU_VIEW) -> Geometry:
 
 
 def refine_geometry_ecc(video_frame: np.ndarray, emu_frame: np.ndarray, geom: Geometry,
-                        view=EMU_VIEW) -> tuple[Geometry, float]:
+                        view=EMU_VIEW, exclude=()) -> tuple[Geometry, float]:
     """Affine ECC between the emulator frame (template) and the video frame.
     Returns the refined geometry and the correlation (``-1`` on failure)."""
     cv2 = _cv2()
@@ -181,6 +251,13 @@ def refine_geometry_ecc(video_frame: np.ndarray, emu_frame: np.ndarray, geom: Ge
     x0, x1 = (warp[0, 0] * np.array(view[0::2]) + warp[0, 2]).tolist()
     y0, y1 = (warp[1, 1] * np.array(view[1::2]) + warp[1, 2]).tolist()
     mask[max(0, int(y0) + 3):max(0, int(y1) - 3), max(0, int(x0) + 3):max(0, int(x1) - 3)] = 1
+    # overlay boxes (feature cells of the emulator frame) under the initial warp
+    cw, ch = EMU_W / FEAT_W, EMU_H / FEAT_H
+    for r0, c0, r1, c1 in exclude:
+        ex = warp[0, 0] * np.array([c0 * cw, c1 * cw]) + warp[0, 2]
+        ey = warp[1, 1] * np.array([r0 * ch, r1 * ch]) + warp[1, 2]
+        mask[max(0, int(ey[0]) - 2):max(0, int(np.ceil(ey[1])) + 2),
+             max(0, int(ex[0]) - 2):max(0, int(np.ceil(ex[1])) + 2)] = 0
     crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 200, 1e-6)
     try:
         cc, warp = cv2.findTransformECC(tmpl, inp, warp, cv2.MOTION_AFFINE, crit, mask, 5)
@@ -192,7 +269,7 @@ def refine_geometry_ecc(video_frame: np.ndarray, emu_frame: np.ndarray, geom: Ge
 
 
 def polish_geometry(vids: list[np.ndarray], targets: list[np.ndarray], geom: Geometry,
-                    rounds: int = 4) -> tuple[Geometry, float, float]:
+                    rounds: int = 4, keep: Optional[np.ndarray] = None) -> tuple[Geometry, float, float]:
     """Coordinate descent on (x, y, w, h) that minimises the mean feature distance
     between the resampled video frames ``vids`` and the synced emulator features
     ``targets``. It optimises exactly what the scorer compares, so it catches what
@@ -203,7 +280,7 @@ def polish_geometry(vids: list[np.ndarray], targets: list[np.ndarray], geom: Geo
 
     def cost(p):
         g = Geometry(*p)
-        return float(np.mean([pixel_distance(features_from_small(g.to_emu(v)), t)
+        return float(np.mean([pixel_distance(features_from_small(g.to_emu(v), keep), t)
                               for v, t in zip(vids, targets)]))
 
     p = [geom.x, geom.y, geom.w, geom.h]
@@ -228,10 +305,15 @@ def polish_geometry(vids: list[np.ndarray], targets: list[np.ndarray], geom: Geo
 # colour
 
 
-def fit_color(vsmall: np.ndarray, esmall: np.ndarray) -> ColorModel:
-    """Per-channel robust least squares ``emu ~ gain * video + offset`` on the viewport."""
-    v = vsmall[:, 2:58].reshape(-1, 3).astype(np.float64)
-    e = esmall[:, 2:58].reshape(-1, 3).astype(np.float64)
+def fit_color(vsmall: np.ndarray, esmall: np.ndarray, keep: Optional[np.ndarray] = None) -> ColorModel:
+    """Per-channel robust least squares ``emu ~ gain * video + offset`` on the viewport
+    (without the cells ``keep`` excludes)."""
+    sel = np.zeros((FEAT_H, FEAT_W), bool)
+    sel[VIEW_TOP:VIEW_BOTTOM] = True
+    if keep is not None:
+        sel &= np.asarray(keep, bool)
+    v = vsmall[:, sel].reshape(-1, 3).astype(np.float64)
+    e = esmall[:, sel].reshape(-1, 3).astype(np.float64)
     gain, off = [], []
     for c in range(3):
         x, y = v[:, c], e[:, c]
@@ -327,7 +409,8 @@ def _decode_frames(video, indices: set[int]) -> dict[int, np.ndarray]:
 
 def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode: str = "state", *,
               geometry: Optional[Geometry] = None, cache_dir=None, ref_vis: Optional[int] = None,
-              top_k: int = 6, ecc: bool = True, log: Callable[[str], None] = print) -> Calibration:
+              top_k: int = 6, ecc: bool = True, log: Callable[[str], None] = print,
+              auto_mask: bool = True, mask_rects: Optional[list] = None) -> Calibration:
     video = Path(video)
     info = probe(video)
     notes: list[str] = []
@@ -412,6 +495,28 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
                   if mode == "state" else "The video may not match this emulator setup."))
         notes.append(msg)
 
+    # 4b. overlay mask. Sync first (with the overlays present: they are a small
+    # share of the frame), then find them, then refine geometry and colour with
+    # them excluded. Auto-proposal in power-on mode only, where the synced
+    # reference (the intro) is exact; --mask rectangles in any mode.
+    boxes: list = []
+    if auto_mask and mode == "power-on":
+        vmap = video_frame_for_vi(tm, pts)
+        mp = [(v, vmap[v]) for v in synced if v in vmap]
+        boxes, area = propose_mask([small[k] for _, k in mp], [downscale(synced[v]) for v, _ in mp])
+        if area > MASK_MAX_AREA:
+            notes.append(f"overlay mask proposal covers {area:.0%} of the viewport (> {MASK_MAX_AREA:.0%}), "
+                         f"not used: the video may not match the emulator")
+            boxes = []
+        elif boxes:
+            log(f"overlay mask: {len(boxes)} box(es) {boxes} (feature cells), {area:.1%} of the viewport")
+    if mask_rects:
+        boxes = boxes + boxes_from_video_rects(mask_rects, geom)
+    keep = keep_from_boxes(boxes)
+    if keep is not None:
+        feats = features(small, None, keep)
+    efeat_of = lambda img: frame_features(img, keep)
+
     # 5. geometry refinement (ECC) on the synced frames with the most texture
     vmap = video_frame_for_vi(tm, pts)
     pairs = [(v, vmap[v]) for v in synced if v in vmap and synced[v].std() > 20]
@@ -419,7 +524,7 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
     if ecc and pairs and geometry is None:
         pairs = sorted(pairs, key=lambda p: -float(synced[p[0]].std()))[:3]
         vids = _decode_frames(video, {k for _, k in pairs})
-        res = [refine_geometry_ecc(vids[k], synced[v], geom) for v, k in pairs]
+        res = [refine_geometry_ecc(vids[k], synced[v], geom, exclude=boxes) for v, k in pairs]
         good = [(g, cc) for g, cc in res if cc > 0.8]
         if good:
             med = Geometry(*np.median([[g.x, g.y, g.w, g.h] for g, _ in good], axis=0).tolist())
@@ -429,8 +534,8 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
             # the synced emulator frames can be approximate (state mode), so ECC
             # must also lower the feature distance on those frames
             def dist(gm):
-                return float(np.mean([pixel_distance(features_from_small(gm.to_emu(vids[k])),
-                                                     frame_features(synced[v])) for v, k in pairs]))
+                return float(np.mean([pixel_distance(features_from_small(gm.to_emu(vids[k]), keep),
+                                                     efeat_of(synced[v])) for v, k in pairs]))
             d_box, d_ecc = dist(geom), dist(med)
             if dx > 0.05 * geom.w or d_ecc >= d_box:
                 notes.append(f"ECC geometry (x={med.x:.1f} y={med.y:.1f} w={med.w:.1f} h={med.h:.1f}, "
@@ -441,7 +546,7 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
                 log(f"ECC (cc {ecc_cc:.3f}): x={geom.x:.1f} y={geom.y:.1f} w={geom.w:.1f} h={geom.h:.1f}")
                 if geom != old:
                     pts, small = load_thumbnails(video, geom, cache_dir)
-                    feats = features(small)
+                    feats = features(small, None, keep)
         else:
             notes.append("ECC did not converge: " + ", ".join(f"{cc:.3f}" for _, cc in res))
 
@@ -456,25 +561,25 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
         if ppairs:
             vids = _decode_frames(video, {k for _, k in ppairs})
             new, c0, c1 = polish_geometry([vids[k] for _, k in ppairs],
-                                          [frame_features(synced[v]) for v, _ in ppairs], geom)
+                                          [efeat_of(synced[v]) for v, _ in ppairs], geom, keep=keep)
             if c1 < 0.99 * c0:
                 log(f"geometry polish: x={new.x:.2f} y={new.y:.2f} w={new.w:.2f} h={new.h:.2f} "
                     f"(synced distance {c0:.4f} -> {c1:.4f})")
                 geom = new
                 pts, small = load_thumbnails(video, geom, cache_dir)
-                feats = features(small)
+                feats = features(small, None, keep)
 
     # 6. colour
     vmap = video_frame_for_vi(tm, pts)
     cpairs = [(v, vmap[v]) for v in synced if v in vmap]
     color = ColorModel()
     if cpairs:
-        efeat = {v: frame_features(synced[v]) for v, _ in cpairs}
+        efeat = {v: efeat_of(synced[v]) for v, _ in cpairs}
         before = float(np.mean([pixel_distance(feats[k], efeat[v]) for v, k in cpairs]))
         vs = np.stack([small[k] for _, k in cpairs])
         es = np.stack([downscale(synced[v]) for v, _ in cpairs])
-        fitted = fit_color(vs, es)
-        f2 = features(small, fitted)
+        fitted = fit_color(vs, es, keep)
+        f2 = features(small, fitted, keep)
         after = float(np.mean([pixel_distance(f2[k], efeat[v]) for v, k in cpairs]))
         # the synced emulator frames are only approximately right in state mode
         # (greedy fit), so keep identity unless the fit clearly helps
@@ -486,19 +591,21 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
             f"synced distance {before:.4f} -> {after:.4f} ({'kept' if color is fitted else 'identity kept'})")
     for n in notes:
         log("note: " + n)
-    dup = duplicates(small)
+    dup = duplicates(small, keep=keep)
     phase = int(vi0 % 2) if fps < 45 else None
     return Calibration(video=str(video), width=info.width, height=info.height, frames=len(pts),
                        fps=round(fps, 3), geometry=geom, color=color, vi0=int(vi0), t0=float(pts[0]),
                        rate=60.0, mode=mode, phase=phase, align_cost=float(best_cost),
                        align_margin=float(margin), align_t=float(align_t), ambiguous=ambiguous,
                        tied=[int(v) for v in tied], ecc=ecc_cc, duplicates=int(dup.sum()),
-                       bbox=list(bbox), notes=notes)
+                       bbox=list(bbox), notes=notes, mask_boxes=[[int(t) for t in b] for b in boxes])
 
 
 def targets_from_video(video: "str | Path", cal: Calibration, vi_min=None, vi_max=None,
                        cache_dir=None) -> dict[int, np.ndarray]:
     """Search targets (VI -> features) of a calibrated video."""
     pts, small = load_thumbnails(video, cal.geometry, cache_dir)
-    feats = features(small, cal.color)
-    return video_targets(cal.timemap(), pts, feats, vi_min, vi_max, duplicates(small))
+    keep = cal.keep()
+    feats = features(small, cal.color, keep)
+    tg = video_targets(cal.timemap(), pts, feats, vi_min, vi_max, duplicates(small, keep=keep))
+    return Targets(tg, keep=keep)

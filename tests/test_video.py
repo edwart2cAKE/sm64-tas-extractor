@@ -224,3 +224,67 @@ def test_polish_geometry_recovers_a_half_pixel_shift():
     assert c1 < 0.5 * c0
     assert abs(g.x + 0.5) <= 0.2 and abs(g.y + 0.5) <= 0.2
     assert abs(g.w - 640) <= 1.0 and abs(g.h - 480) <= 1.0
+
+
+def _paired_video(n_game_frames=20, stale_at=None, shift=0):
+    """Synthetic 60 fps SM64-like clip: game frame g is shown on VIs 2g and 2g+1
+    (features = g). ``stale_at`` = a fresh VI whose frame repeats the previous
+    one. ``shift`` = calibration off by that many VIs (vi0 - 1 is equivalent)."""
+    from tasx.align.timemap import TimeMap
+    frames, dup = [], []
+    for vi in range(2 * n_game_frames):
+        g = vi // 2
+        if stale_at is not None and vi == stale_at:
+            g = (vi - 1) // 2                               # repeats the previous VI's picture
+        frames.append(g)
+    for k, g in enumerate(frames):
+        dup.append(k > 0 and g == frames[k - 1])
+    pts = np.arange(len(frames)) / 60.0
+    feats = np.array(frames, float)[:, None]
+    return TimeMap(0 - shift, 0.0), pts, feats, np.array(dup)
+
+
+def test_stale_frame_rule_repairs_a_repeat_on_a_fresh_vi():
+    from tasx.align.timemap import video_targets
+    tm, pts, feats, dup = _paired_video(stale_at=20)            # VI 20 should show game frame 10
+    assert video_targets(tm, pts, feats, dup=None)[20][0] == 9  # without the rule: the stale picture
+    tg = video_targets(tm, pts, feats, dup=dup)
+    assert tg[20][0] == 10                                      # repaired from VI 21
+    assert all(tg[v][0] == v // 2 for v in range(0, 38, 2))     # every fresh VI right
+
+
+def test_stale_frame_rule_is_phase_aware():
+    """Calibrated one VI early (equivalent offset): polls land on the repeat VIs,
+    which are all duplicates, and the rule must not move them to the next frame."""
+    from tasx.align.timemap import fresh_parity, video_targets
+    tm, pts, feats, dup = _paired_video(shift=1)
+    assert fresh_parity(tm.vis(pts), dup) == 1
+    tg, plain = video_targets(tm, pts, feats, dup=dup), video_targets(tm, pts, feats, dup=None)
+    assert all(np.array_equal(tg[v], plain[v]) for v in plain if v % 2 == 0)
+
+
+def test_masked_features_ignore_an_overlay():
+    from tasx.observe import features_from_small
+    rng = np.random.default_rng(0)
+    a = rng.uniform(0, 255, (60, 80, 3)).astype(np.float32)
+    b = a.copy()
+    b[44:52, 2:14] = 255.0                                      # a burned-in overlay
+    keep = np.ones((60, 80), bool)
+    keep[42:54, 0:16] = False
+    assert np.array_equal(features_from_small(a, keep), features_from_small(b, keep))
+    assert not np.array_equal(features_from_small(a), features_from_small(b))
+
+
+def test_propose_mask_finds_an_overlay_and_nothing_else():
+    from tasx.align.calibrate import propose_mask
+    rng = np.random.default_rng(1)
+    emu = [rng.uniform(0, 255, (60, 80, 3)).astype(np.float32) for _ in range(20)]
+    noisy = [e + rng.normal(0, 3, e.shape).astype(np.float32) for e in emu]   # compression-like noise
+    assert propose_mask(noisy, emu)[0] == []
+    over = [n.copy() for n in noisy]
+    for o in over:
+        o[45:50, 3:12] = 255.0
+    boxes, area = propose_mask(over, emu)
+    assert len(boxes) == 1 and 0 < area < 0.1
+    r0, c0, r1, c1 = boxes[0]
+    assert r0 <= 45 and r1 >= 50 and c0 <= 3 and c1 >= 12

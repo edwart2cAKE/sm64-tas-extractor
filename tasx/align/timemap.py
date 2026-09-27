@@ -38,7 +38,18 @@ def frame_vis_rel(pts: np.ndarray, rate: float = 60.0) -> np.ndarray:
 def video_targets(tm: TimeMap, pts: np.ndarray, feats: np.ndarray, vi_min: Optional[int] = None,
                   vi_max: Optional[int] = None, dup: Optional[np.ndarray] = None) -> dict[int, np.ndarray]:
     """VI -> target features. A VI with several frames keeps the first
-    non-duplicate one; a missing VI ``v`` takes the frame at ``v + 1``."""
+    non-duplicate one; a missing VI ``v`` takes the frame at ``v + 1``.
+
+    **Stale frames (60 fps).** SM64 shows each game frame on two consecutive VIs:
+    a "fresh" VI with the new picture, then a repeat. A frame on a fresh VI that
+    repeats its predecessor while the very next frame (VI ``v + 1``) differs
+    cannot be a real picture: it's a capture that repeated the previous frame.
+    That VI takes the frame at ``v + 1``, the second copy of the real picture.
+    Which VI parity is fresh comes from the data (:func:`fresh_parity`); it
+    depends on the calibrated ``vi0``, since ``vi0 - 1`` is an equivalent offset
+    that puts every poll on the repeat. A static scene repeats on both VIs, so
+    the rule leaves it alone. At 30 fps there is no frame at ``v + 1``, so it
+    never applies (a repeat there is indistinguishable from a static scene)."""
     vis = tm.vis(pts)
     direct: dict[int, int] = {}
     for k, v in enumerate(vis):
@@ -49,11 +60,37 @@ def video_targets(tm: TimeMap, pts: np.ndarray, feats: np.ndarray, vi_min: Optio
         if cur is None or (dup is not None and dup[cur] and not dup[k]):
             direct[v] = k
     idx = dict(direct)
+    fresh = fresh_parity(vis, dup)
+    if fresh is not None:
+        for v, k in direct.items():
+            nxt = direct.get(v + 1)
+            if v % 2 == fresh and dup[k] and nxt == k + 1 and not dup[nxt]:
+                idx[v] = nxt
     for v, k in direct.items():
         if v - 1 not in direct:
             idx[v - 1] = k
     return {v: feats[k] for v, k in idx.items()
             if (vi_min is None or v >= vi_min) and (vi_max is None or v <= vi_max)}
+
+
+def fresh_parity(vis: np.ndarray, dup: Optional[np.ndarray], min_gap: float = 0.3) -> Optional[int]:
+    """VI parity (0/1) of the frames that carry SM64's new pictures in a 60 fps
+    video, or None if there is no clear pairing (30 fps, a mostly static clip).
+    While the game moves, the repeat VI of each pair is always a duplicate and
+    the fresh VI only in static stretches, so the fresh parity is the one with
+    the clearly lower duplicate rate."""
+    if dup is None or len(vis) < 8:
+        return None
+    par = np.asarray(vis) % 2
+    rates = []
+    for p in (0, 1):
+        n = int((par == p).sum())
+        if n < 4:
+            return None
+        rates.append(float(np.asarray(dup)[par == p].mean()))
+    if abs(rates[0] - rates[1]) <= min_gap:
+        return None
+    return 0 if rates[0] < rates[1] else 1
 
 
 def video_frame_for_vi(tm: TimeMap, pts: np.ndarray) -> dict[int, int]:

@@ -53,25 +53,50 @@ def downscale(img: np.ndarray) -> np.ndarray:
     return img.reshape(FEAT_H, fy, FEAT_W, fx, 3).mean(axis=(1, 3), dtype=np.float32)
 
 
-def features_from_small(small_rgb: np.ndarray) -> np.ndarray:
+def features_from_small(small_rgb: np.ndarray, keep: "np.ndarray | None" = None) -> np.ndarray:
     """(60, 80, 3) float RGB -> (2, 60, 80) float32: normalised gray + gradient magnitude.
-    Rows outside the SM64 viewport are 0 in both channels."""
+    Rows outside the SM64 viewport are 0 in both channels.
+
+    ``keep`` ((60, 80) bool, optional) excludes cells, e.g. a video's burned-in
+    overlays: the gray is normalised over the kept viewport cells only, excluded
+    cells are set to 0 *before* the gradient, and both channels are 0 there. Both
+    sides of a comparison must use the same ``keep``; then the excluded cells
+    cancel exactly and nothing of the overlay leaks into the statistics."""
     gray = np.asarray(small_rgb, dtype=np.float32) @ GRAY_WEIGHTS
     view = gray[VIEW_TOP:VIEW_BOTTOM]
     out = np.zeros((2, FEAT_H, FEAT_W), dtype=np.float32)
-    g = (view - view.mean()) / (view.std() + 8.0)
+    if keep is None:
+        g = (view - view.mean()) / (view.std() + 8.0)
+    else:
+        k = np.asarray(keep, bool)[VIEW_TOP:VIEW_BOTTOM]
+        sel = view[k]
+        g = (view - sel.mean()) / (sel.std() + 8.0)
+        g[~k] = 0.0
     out[0, VIEW_TOP:VIEW_BOTTOM] = g
     gx = np.zeros_like(g)
     gy = np.zeros_like(g)
     gx[:, 1:-1] = g[:, 2:] - g[:, :-2]
     gy[1:-1, :] = g[2:, :] - g[:-2, :]
     out[1, VIEW_TOP:VIEW_BOTTOM] = np.hypot(gx, gy)
+    if keep is not None:
+        out[:, ~np.asarray(keep, bool)] = 0.0
     return out
 
 
-def frame_features(img: np.ndarray) -> np.ndarray:
+def frame_features(img: np.ndarray, keep: "np.ndarray | None" = None) -> np.ndarray:
     """(H, W, 3) uint8 emulator frame -> (2, 60, 80) float32 features."""
-    return features_from_small(downscale(img))
+    return features_from_small(downscale(img), keep)
+
+
+class Targets(dict):
+    """VI -> target features, plus the ``keep`` mask the targets were computed
+    with (None = every cell). The scorer computes the emulator's features with
+    the same mask. The mask rides on the targets so it reaches every worker
+    process and every runner (search, repair) that the targets reach."""
+
+    def __init__(self, *args, keep: "np.ndarray | None" = None, **kw):
+        super().__init__(*args, **kw)
+        self.keep = None if keep is None else np.asarray(keep, bool)
 
 
 def warm_up_renderer(emu, state) -> None:
@@ -111,6 +136,7 @@ class Scorer:
             raise ValueError(kind)
         self.kind = kind
         self.targets = targets
+        self.keep = getattr(targets, "keep", None)     # see Targets
 
     def observe(self, emu, g):
         if self.kind == "ram":
@@ -118,7 +144,7 @@ class Scorer:
         if emu.frames_since_load < 1:
             return None                     # plugin hasn't rendered this branch yet
         try:
-            return frame_features(emu.get_frame())
+            return frame_features(emu.get_frame(), self.keep)
         except StaleFrameError:
             return None
 

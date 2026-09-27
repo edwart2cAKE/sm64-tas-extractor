@@ -27,11 +27,14 @@ class VideoWriter:
         self.n = 0
         self._av = av
 
-    def write(self, rgb: np.ndarray) -> None:
+    def write(self, rgb: np.ndarray, pts: "int | None" = None) -> None:
+        """Append a frame. ``pts`` (in 1/fps units) defaults to the frame count;
+        pass it explicitly to leave a gap (a dropped frame) without shifting the
+        timestamps of the frames after it."""
         if self.n == 0:
             self.s.width, self.s.height = rgb.shape[1], rgb.shape[0]
         fr = self._av.VideoFrame.from_ndarray(np.ascontiguousarray(rgb), format="rgb24")
-        fr.pts = self.n
+        fr.pts = self.n if pts is None else int(pts)
         fr.time_base = self.tb
         for p in self.s.encode(fr):
             self.c.mux(p)

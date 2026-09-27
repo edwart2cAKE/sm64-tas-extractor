@@ -115,7 +115,9 @@ def cmd_calibrate(args) -> None:
     out = Path(args.out) if args.out else video.with_suffix(".calib.json")
     with Emulator(_rom(args), video=args.search_plugin) as emu:
         start, _ = G.start_state(emu, Path(args.start_cache))
-        cal = calibrate(video, emu, start, args.mode, geometry=_parse_crop(args.crop), ecc=not args.no_ecc)
+        cal = calibrate(video, emu, start, args.mode, geometry=_parse_crop(args.crop), ecc=not args.no_ecc,
+                        auto_mask=not args.no_auto_mask,
+                        mask_rects=[(g.x, g.y, g.w, g.h) for g in map(_parse_crop, args.mask or [])])
     cal.save(out)
     print(f"wrote {out}: vi0 {cal.vi0}, fps {cal.fps}, phase {cal.phase}, "
           f"geometry ({cal.geometry.x:.1f}, {cal.geometry.y:.1f}, {cal.geometry.w:.1f}, {cal.geometry.h:.1f}), "
@@ -126,11 +128,30 @@ def cmd_calibrate(args) -> None:
 
         gt = G.load(Path(args.check_gt) / "gt.npz")
         tg = targets_from_video(video, cal)
+        if cal.mask_boxes:
+            print("note: gt.npz holds unmasked features, so with an overlay mask the distances below "
+                  "include the mask's effect on normalisation (not zero even in sync)")
         from ..observe import pixel_distance
 
         ds = [pixel_distance(tg[int(v)], gt["pix"][i]) for i, v in enumerate(gt["vi"]) if int(v) in tg]
         print(f"video targets vs ground-truth frames: {len(ds)}/{len(gt['vi'])} polls covered, "
               f"distance mean {np.mean(ds):.4f} max {np.max(ds):.4f}")
+
+
+def cmd_overlay(args) -> None:
+    import json
+
+    from .. import groundtruth as G
+    from .overlay import overlay_video
+
+    src = Path(args.video)
+    meta = json.loads(src.with_suffix(".json").read_text())      # written by render-gt
+    gt = G.load(Path(args.run) / "gt.npz")
+    out = Path(args.out) if args.out else src.with_name(src.stem + "_overlay.mkv")
+    m = overlay_video(src, out, meta["first_vi"], meta["poll_vis"], gt["inputs"],
+                      drops=args.drop or (), dups=args.dup or ())
+    print(f"wrote {out}: {m['frames_out']} of {m['frames_in']} frames; "
+          f"dropped VIs {m['dropped_vis']}, duplicated VIs {m['duplicated_vis']}")
 
 
 def video_search_targets(args, run_dir: Path, gt: dict, n: int, lookahead: int) -> dict:
@@ -166,6 +187,15 @@ def add_commands(sub) -> None:
                    help="graphics plugin that renders the source video (PLAN.md 10.2 rung 5: "
                         "differs from --search-plugin on tasx search)")
     p.set_defaults(fn=cmd_render_gt)
+    p = sub.add_parser("overlay", help="burn in a timer and input display, drop/duplicate frames "
+                       "(PLAN.md 10.2 rung 6)")
+    p.add_argument("video", help="lossless video from render-gt (its .json gives the VI layout)")
+    p.add_argument("run", help="run directory with gt.npz (inputs for the input display)")
+    p.add_argument("-o", "--out")
+    p.add_argument("--drop", type=int, action="append", metavar="VI", help="drop the frame at this VI")
+    p.add_argument("--dup", type=int, action="append", metavar="VI",
+                   help="replace the frame at this VI with a repeat of the previous one")
+    p.set_defaults(fn=cmd_overlay)
     p = sub.add_parser("degrade", help="build degradation-ladder videos (PLAN.md 10.2) with ffmpeg")
     p.add_argument("video")
     p.add_argument("-o", "--out")
@@ -179,6 +209,10 @@ def add_commands(sub) -> None:
     p.add_argument("--crop", help="override geometry: x,y,w,h of the 640x480 emulator frame in video pixels")
     p.add_argument("--no-ecc", action="store_true")
     p.add_argument("--check-gt", metavar="RUN", help="compare the video targets with RUN/gt.npz")
+    p.add_argument("--mask", action="append", metavar="X,Y,W,H",
+                   help="ignore this rectangle (video pixels), e.g. a burned-in overlay; repeatable")
+    p.add_argument("--no-auto-mask", action="store_true",
+                   help="don't propose overlay masks automatically (power-on mode)")
     p.add_argument("--search-plugin", default="rice", choices=["rice", "glide64mk2"],
                    help="graphics plugin used to render the reference frames calibration aligns "
                         "against - should match `tasx search`'s --search-plugin, not necessarily "

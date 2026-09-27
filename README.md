@@ -618,6 +618,108 @@ identical. Open questions:
    flags them as ambiguous; resolving them needs a longer joint fit of
    offset and inputs, or accepting either offset.
 
+### Rung 6: overlays + dropped/duplicated frames (2026-09-26)
+
+Source: the lossless Rice power-on render (`gt60_poweron.mkv`: floor 0, and
+calibration is unambiguous), so anything that goes wrong comes from the
+overlays or the frame edits.
+
+```sh
+tasx overlay runs/basic/video/gt60_poweron.mkv runs/basic -o runs/basic/video/r6_overlay_dropdup.mkv \
+    --dup 3818 --dup 3850 --dup 3825 --drop 3830 --drop 3866 --drop 3841
+tasx calibrate runs/basic/video/r6_overlay_dropdup.mkv --mode power-on
+tasx search runs/basic --video runs/basic/video/r6_overlay_dropdup.mkv --polls 45 --beam 8 --workers 12
+```
+
+`tasx overlay` (`tasx/video/overlay.py`) burns in two overlays and edits
+frames:
+- **Timer:** `m:ss.cc` from the VI count, so it changes on every VI.
+- **Input display:** a stick circle and dot, plus A/B/Z/S and C buttons lit
+  when pressed, driven by the real inputs.
+- Both sit inside the viewport, bottom left, clear of SM64's HUD.
+- **Duplicates** ("stale frames") at poll VIs 3818 and 3850, during the run:
+  the previous composited frame is repeated, overlay included, as an encoder
+  would.
+- **Drops** at poll VIs 3830 and 3866.
+- **Controls:** one duplicate (3825) and one drop (3841) on non-poll VIs.
+- Drops leave a real gap in the timestamps (`VideoWriter.write(pts=)`); later
+  frames keep their VIs, which `read_pts` confirms.
+
+**Overlay masks** (`calibrate`, `observe.features_from_small(keep=)`,
+`observe.Targets`):
+- **How they're found.** After sync, and in power-on mode only (the intro is
+  an exact reference), cells whose gray differs from the emulator by more
+  than 24 levels in at least half the synced frames are grouped into
+  bounding boxes. The cells are first dilated by 2, so an input display's
+  circle and its thin letters fuse into one widget. Boxes rather than the
+  differing cells, because the input display is static in the intro: a lit
+  button or a moving stick dot later lands on cells that never differed.
+- **How they're applied.** Gray is normalised over the kept cells only, and
+  masked cells are zeroed *before* the gradient. So with the same mask on
+  both sides, an overlay cancels exactly: masked features are bit-identical
+  with or without it.
+- **How they reach the workers.** The mask travels on the targets object
+  (`Targets.keep`), so it reaches every worker and runner. The search checks
+  that every worker's scorer reports the coordinator's mask cell count and
+  refuses to run otherwise ("confirmed in all 12 workers").
+- **What else uses it.** ECC, the geometry polish, the colour fit and
+  duplicate detection all exclude the mask. `--mask x,y,w,h` adds boxes by
+  hand in any mode; `--no-auto-mask` turns the proposal off.
+- **Result here:** one box (feature cells rows 41–57, cols 0–20, 8% of the
+  viewport) covering the input display and the timer. Synced distance 0.0000
+  (0.976 before the dilation merged the widget). vi0 1, paired t 11.3: sync
+  works with the overlays present.
+- **No false positives:** the mask is empty on all 10 earlier rung videos and
+  on the glide power-on video (H.264 noise and the plugin floor stay under
+  the threshold).
+
+**Stale frames** (`timemap.video_targets`, `fresh_parity`):
+- **Drops need nothing new.** A dropped poll VI already takes the frame at
+  `v + 1`, which is the second copy of the same picture.
+- **Stale duplicates do need handling.** SM64 shows each game frame on a
+  fresh VI and then a repeat. A frame on a fresh VI that repeats its
+  predecessor, while the next VI's frame differs, is a stale capture; that
+  VI takes the frame at `v + 1`.
+- **Phase-aware.** Which VI parity is fresh is measured from the duplicate
+  rates. A first version without that fired on almost every poll of
+  `r3_crf23`: its calibrated vi0 is 3789, an equivalent offset that puts
+  every poll on the repeat VI.
+- **Scope.** Static scenes repeat on both VIs and are left alone. 30 fps
+  videos have no `v + 1` frame, so the rule is off there.
+- **No effect on earlier rungs:** it changes no poll-VI target on any of
+  them.
+- **Duplicate detection uses the mask**, since a timer that changes every VI
+  would otherwise hide every repeat.
+- **Perception check** (`runs/rung6_perception.py`: masked video targets vs
+  masked features decoded from the clean video): 271 of 271 poll VIs exact.
+  Before the rule, polls 14 and 30 (the stale frames) were off.
+
+**Search, polls 0–45** (beam 8, 12 workers):
+
+| run | Mario/camera equal | first mismatch | position error (max / mean) | raw inputs identical |
+|---|---|---|---|---|
+| baseline: clean video (rung 5 run A) | 100% | never | 0.00 / 0.000 | – |
+| A. mask, no stale-frame rule | 86.7% | poll 39 (diverges at poll 30) | 0.92 / 0.090 | 93.3% |
+| **B. mask + stale-frame rule (the rung-6 setup)** | **100%** | **never** | **0.00 / 0.000** | **100%** |
+| C. no mask (so no duplicate detection either) | 100% | never | 0.00 / 0.000 | 100% |
+
+What the runs show:
+- **Stale frames are a near-tie hazard.** In A, the stale frame at poll 30
+  tipped the search to a half-strength stick, `(0, 61)`: slowing Mario matches
+  a frame that's one poll behind. That changed hidden state (the running
+  animation) and caused small stick compensations from poll 39. In C the same
+  stale frame didn't tip it. B removes the hazard at the source, because with
+  the rule the targets at every poll VI are exact.
+- **On a zero-floor video the overlays alone don't mislead the search (C).**
+  Every candidate is missing the same overlay, so it adds almost the same
+  distance to all of them. What the mask buys here is exact targets and
+  duplicate detection.
+- **Open:** whether overlays matter once there *is* a floor (overlays on
+  another plugin's or real footage), where they could combine with it.
+- **Open:** repeats in 30 fps and VFR videos (encoders that drop SM64's
+  natural repeats), where a stale frame looks like a static scene. PLAN.md
+  suggests down-weighting there; not done.
+
 ### Testing note
 
 `.venv/bin/python -m pytest tests pym64/tests -q` fails at collection with

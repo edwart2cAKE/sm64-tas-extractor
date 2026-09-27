@@ -39,6 +39,20 @@ def cmd_gt(args) -> None:
     print(f"wrote {out / 'gt.npz'}: {len(gt['inputs'])} polls, VIs {gt['vi'][0]}..{gt['vi'][-1]}")
 
 
+def _check_worker_masks(pool, targets) -> None:
+    """Every worker's scorer must use the coordinator's overlay mask: a mask that
+    only one side applies would silently skew every pixel distance."""
+    from .search import scorer_mask_cells
+
+    keep = getattr(targets, "keep", None)
+    want = 0 if keep is None else int((~keep).sum())
+    seen = pool.broadcast(scorer_mask_cells)
+    if any(n != want for n in seen):
+        sys.exit(f"overlay mask mismatch: coordinator {want} masked cells, workers {seen}")
+    if want:
+        print(f"overlay mask: {want} feature cells excluded, confirmed in all {len(seen)} workers", flush=True)
+
+
 def cmd_search(args) -> None:
     from pym64 import Emulator
     from pym64.pool import EmulatorPool
@@ -97,12 +111,17 @@ def cmd_search(args) -> None:
 
         if args.workers > 1:
             with EmulatorPool(args.workers, rom, video=args.search_plugin) as pool:
-                res, repairs = search(lambda p, st: PoolRunner(pool, args.scorer, targets, p, st))
+                def make_runner(p, st):
+                    r = PoolRunner(pool, args.scorer, targets, p, st)
+                    _check_worker_masks(pool, targets)
+                    return r
+                res, repairs = search(make_runner)
         else:
             res, repairs = search(lambda p, st: LocalRunner(emu, args.scorer, targets, p, st))
     elif args.workers > 1:
         with EmulatorPool(args.workers, rom, video=args.search_plugin) as pool, \
                 PoolRunner(pool, args.scorer, targets, params, start) as runner:
+            _check_worker_masks(pool, targets)
             res = run(runner, start, start_hash, n, params, progress)
     else:
         with LocalRunner(emu, args.scorer, targets, params, start) as runner:

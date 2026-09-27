@@ -100,21 +100,29 @@ class ColorModel:
         return small * np.asarray(self.gain, np.float32) + np.asarray(self.offset, np.float32)
 
 
-def features(small: np.ndarray, color: Optional[ColorModel] = None) -> np.ndarray:
-    """(N, 60, 80, 3) thumbnails -> (N, 2, 60, 80) features."""
+def features(small: np.ndarray, color: Optional[ColorModel] = None,
+             keep: Optional[np.ndarray] = None) -> np.ndarray:
+    """(N, 60, 80, 3) thumbnails -> (N, 2, 60, 80) features (``keep``: see
+    :func:`tasx.observe.features_from_small`)."""
     if color is not None:
         small = color.apply(small)
-    return np.stack([features_from_small(s) for s in small]) if len(small) else \
+    return np.stack([features_from_small(s, keep) for s in small]) if len(small) else \
         np.zeros((0, 2, FEAT_H, FEAT_W), np.float32)
 
 
-def duplicates(small: np.ndarray, threshold: float = 0.75) -> np.ndarray:
+def duplicates(small: np.ndarray, threshold: float = 0.75, keep: Optional[np.ndarray] = None) -> np.ndarray:
     """Flag frames that (nearly) repeat the previous one: mean absolute RGB
     difference at 80x60 below ``threshold`` (0-255 scale). Compression noise
-    stays well under 0.75 at 80x60; a one-VI game change is several units."""
+    stays well under 0.75 at 80x60; a one-VI game change is several units.
+    With ``keep``, only kept cells count, so a burned-in timer that changes every
+    VI doesn't hide repeats."""
     if len(small) == 0:
         return np.zeros(0, bool)
-    d = np.abs(np.diff(small, axis=0)).mean(axis=(1, 2, 3))
+    diff = np.abs(np.diff(small, axis=0))
+    if keep is not None:
+        d = diff[:, np.asarray(keep, bool)].mean(axis=(1, 2))
+    else:
+        d = diff.mean(axis=(1, 2, 3))
     return np.concatenate([[False], d < threshold])
 
 

@@ -93,6 +93,15 @@ class Context:
 _CTX: Optional[Context] = None
 
 
+def scorer_mask_cells(emu) -> int:
+    """Feature cells this process's scorer excludes (overlay mask); -1 without a
+    context. Used to check that every worker got the same mask as the coordinator."""
+    if _CTX is None:
+        return -1
+    k = _CTX.scorer.keep
+    return 0 if k is None else int((~k).sum())
+
+
 def setup(emu, kind: str, targets: dict, params: Params, start: SaveState) -> None:
     """Prepare this process's emulator. ``start`` is loaded first so the game's
     tables (e.g. gArctanTable) are in RAM."""
