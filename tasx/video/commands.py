@@ -52,13 +52,25 @@ def cmd_render_gt(args) -> None:
     run_dir = Path(args.run)
     gt = G.load(run_dir / "gt.npz")
     out = Path(args.out) if args.out else run_dir / "video" / ("gt60_poweron.mkv" if args.power_on else "gt60.mkv")
-    with Emulator(_rom(args)) as emu:
+    with Emulator(_rom(args), video=args.video_plugin) as emu:
         start, prefix = G.start_state(emu, Path(args.start_cache))
         meta = render_run(emu, gt["inputs"], out, start=start, prefix=prefix if args.power_on else None,
                           progress=lambda n: print(f"  {n} frames", flush=True))
-    ok = meta["final_hash"] == int(gt["hash"][-1])
-    print(f"wrote {out}: {meta['frames']} frames at 60 fps, first VI {meta['first_vi']}, "
-          f"{meta['polls']} polls; final state matches ground truth: {ok}"
+    # Timing must match the ground truth for any plugin: every poll lands on the same VI.
+    timing_ok = meta["poll_vis"] == [int(v) for v in gt["vi"]]
+    if args.video_plugin == "rice":
+        # same plugin the ground truth was recorded with: the whole RDRAM matches too
+        ok = timing_ok and meta["final_hash"] == int(gt["hash"][-1])
+        check = "final state matches ground truth"
+    else:
+        # another plugin writes its own framebuffer/depth data into RDRAM, so the
+        # RDRAM hash differs on every poll even though the game runs identically
+        # (checked: same VI per poll and same Mario/camera state on all 271 polls
+        # with glide64mk2). Only the timing is checked here.
+        ok = timing_ok
+        check = "timing matches ground truth (RDRAM hash not comparable across plugins)"
+    print(f"wrote {out} [{args.video_plugin}]: {meta['frames']} frames at 60 fps, first VI {meta['first_vi']}, "
+          f"{meta['polls']} polls; {check}: {ok}"
           + (f"; prefix reaches the start VI: {meta['prefix_reaches_start_vi']}" if args.power_on else ""))
     if not ok:
         sys.exit("rendered run does not reproduce the ground truth")
@@ -101,7 +113,7 @@ def cmd_calibrate(args) -> None:
 
     video = Path(args.video)
     out = Path(args.out) if args.out else video.with_suffix(".calib.json")
-    with Emulator(_rom(args)) as emu:
+    with Emulator(_rom(args), video=args.search_plugin) as emu:
         start, _ = G.start_state(emu, Path(args.start_cache))
         cal = calibrate(video, emu, start, args.mode, geometry=_parse_crop(args.crop), ecc=not args.no_ecc)
     cal.save(out)
@@ -146,6 +158,9 @@ def add_commands(sub) -> None:
     p.add_argument("run")
     p.add_argument("-o", "--out")
     p.add_argument("--power-on", action="store_true", help="start at power-on (prefix + run)")
+    p.add_argument("--video-plugin", default="rice", choices=["rice", "glide64mk2"],
+                   help="graphics plugin that renders the source video (PLAN.md 10.2 rung 5: "
+                        "differs from --search-plugin on tasx search)")
     p.set_defaults(fn=cmd_render_gt)
     p = sub.add_parser("degrade", help="build degradation-ladder videos (PLAN.md 10.2) with ffmpeg")
     p.add_argument("video")
@@ -160,4 +175,8 @@ def add_commands(sub) -> None:
     p.add_argument("--crop", help="override geometry: x,y,w,h of the 640x480 emulator frame in video pixels")
     p.add_argument("--no-ecc", action="store_true")
     p.add_argument("--check-gt", metavar="RUN", help="compare the video targets with RUN/gt.npz")
+    p.add_argument("--search-plugin", default="rice", choices=["rice", "glide64mk2"],
+                   help="graphics plugin used to render the reference frames calibration aligns "
+                        "against - should match `tasx search`'s --search-plugin, not necessarily "
+                        "the source video's own plugin (PLAN.md 10.2 rung 5)")
     p.set_defaults(fn=cmd_calibrate)

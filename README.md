@@ -485,6 +485,108 @@ search's outcome in this run — the search's own bisection is finer than the
 ±128-512-unit steps `discrimination.py` tries — but it is the mechanism the
 ladder is meant to stress as clips and inputs get harder.
 
+### Rung 5: different graphics plugin (2026-09-26)
+
+Source video rendered with **glide64mk2**, search rendering with **Rice** (the
+default). New flags: `tasx render-gt --video-plugin`, and `--search-plugin` on
+`tasx calibrate` and `tasx search`.
+
+```sh
+tasx render-gt runs/basic --video-plugin glide64mk2 -o runs/basic/video/gt60_glide.mkv
+tasx calibrate runs/basic/video/gt60_glide.mkv --search-plugin rice --check-gt runs/basic
+```
+
+**Same game, different pixels.** Replaying the Rice-recorded ground truth
+under glide64mk2 gives the same VI for every poll and the same Mario/camera
+RAM on all 271 polls, so this rung tests perception, not emulation. The
+strict RDRAM hash differs on every poll, because each plugin writes its own
+framebuffer/depth data into RDRAM. `render-gt` therefore only checks timing
+when `--video-plugin` isn't Rice.
+
+**The frames are close, but not identical.** At the correct alignment, the
+pixel distance between the two plugins' frames of the same state is mean
+1.59, median 1.32, max 3.94. For comparison, one poll of real motion is
+mean 12.5, and the H.264 rungs above are 0.03–0.07. The plugin swap is by far
+the largest perception perturbation on the ladder so far.
+
+**About a fifth of that is a half-pixel misregistration**
+(`runs/rung5_floor.py`, decoding both lossless videos at the true VIs and
+using the same `Geometry` / `ColorModel` / `features` pipeline as
+calibration):
+
+| glide vs Rice, same state | mean floor |
+|---|---|
+| as captured (identity geometry, no colour) | 1.590 |
+| + per-channel colour fit only | 1.583 |
+| + best sub-pixel shift, dx = −0.5, dy = −0.5 | 1.264 |
+| + shift and colour | **1.258** (median 1.03, max 3.65) |
+
+The best shift is exactly half a pixel on both axes, which looks like the two
+plugins using different pixel-centre conventions. Colour barely matters,
+because the gray feature is normalised per frame. The remaining ~1.26 is real
+rendering difference (filtering, shading).
+
+**Calibration fails.** It picks `vi0` 3788 instead of 3790 (one poll off),
+with margin ×1.0 (no confidence; Rice→Rice gets ×1108). The clip opens with
+Mario standing still, so frames one poll apart differ by as little as 0.085,
+far below the plugin floor. At that wrong offset, ECC also finds the wrong
+geometry (x = +1.1, y = −0.7 instead of −0.5, −0.5). It does report the low
+margin, so the failure is detectable. A fix needs to align on a stretch with
+motion, or reject low margins; the geometry search should also include
+half-pixel offsets.
+
+**Perception check** (`runs/rung5_discrim.py [TARGET.npy]`, correct alignment
+given): at sampled polls, true input vs near misses over the search's 3-poll
+window, counting only the 218 (poll, near miss) pairs that render a
+different image:
+
+| near miss | Rice target | glide, uncorrected | glide, half-pixel + colour corrected |
+|---|---|---|---|
+| overall | 100% | 84.9% | **95.4%** |
+| A toggled | 100% | 100% | 100% |
+| previous input held one poll too long | 100% | 100% | 100% |
+| stick yaw +1024 / −1024 (~5.6°) | 100% | 100% / 80.5% | 100% / 95.1% |
+| stick yaw +256 / −256 (~1.4°) | 100% | 87.5% / 50.0% | 97.5% / 82.5% |
+
+The corrected run's remaining losses are all near-ties (for example 2.03 vs
+2.01, 1.05 vs 1.05).
+
+**Search, polls 0–45, pixel scorer, correct alignment given** (PLAN.md 10.4
+oracle-alignment experiment; beam 8, 12 workers, no `--repair`, whose
+threshold is on the RAM scale). `runs/basic_glide/` and
+`runs/basic_glide_corr/` hold copies of the ground truth whose pixel targets
+are the glide frames, uncorrected and corrected:
+
+| run | Mario/camera equal | first mismatch | position error (max / mean) | raw inputs identical |
+|---|---|---|---|---|
+| A. Rice target, Rice search (fresh baseline) | 100% | never | 0.00 / 0.000 | – |
+| B. glide target (uncorrected), Rice search | 22.2% | poll 10 | 2.46 / 1.258 | 68.9% |
+| C. glide target (corrected), Rice search | 42.2% | poll 19 | **0.61 / 0.346** | 95.6% |
+
+In both B and C, every action and every button matched on all 45 polls. The
+misses are all the same kind: a stick a few degrees off at the start of a
+run-up. `(8, 127)` instead of `(0, 127)` is ~170 yaw units (~1°). In B this
+lasted 8 polls (10–17) and left Mario 1.7 units to the side. In C it lasted 2
+polls (19–20) and left 0.61 units. The search then straightens the stick, but
+the small sideways offset stays, because it is far below what an 80×60
+feature map can see.
+
+**Conclusion:** with a mismatched renderer and correct alignment, the pixel
+scorer recovers the run almost exactly: every action and button right, 95.6%
+of raw inputs identical, position within 0.61 units over 45 polls. That only
+holds once the half-pixel misregistration is corrected; uncorrected, fine
+stick direction is close to a coin flip. What remains is a ~1° stick
+ambiguity at the start of straight run-ups, which leaves sub-unit offsets the
+scorer can't see. Open questions, in order:
+1. Robust calibration under a nonzero floor. This is the blocker for running
+   rung 5 end to end from the video file: align on a stretch with motion,
+   reject low margins, and search half-pixel offsets.
+2. Does the small offset stay small over longer windows, or compound into a
+   visible divergence (for example at a ledge or wall)?
+3. Finer perception for the remaining ~1° ambiguity: higher-resolution
+   features around Mario, or a RAM-projected Mario-position prior
+   (PLAN.md 3.4).
+
 ### Testing note
 
 `.venv/bin/python -m pytest tests pym64/tests -q` fails at collection with

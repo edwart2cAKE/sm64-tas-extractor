@@ -64,7 +64,7 @@ def cmd_search(args) -> None:
                     look_margin=args.look_margin, beam_tau=args.beam_tau, beam_min=args.beam_min)
     rom = _rom(args)
 
-    emu = Emulator(rom)
+    emu = Emulator(rom, video=args.search_plugin)
     start, prefix = G.start_state(emu, Path(args.start_cache))
     if skip:
         emu.load_state(start)
@@ -96,12 +96,12 @@ def cmd_search(args) -> None:
             return SimpleNamespace(inputs=inputs, log=logs, evals=evals), reps
 
         if args.workers > 1:
-            with EmulatorPool(args.workers, rom) as pool:
+            with EmulatorPool(args.workers, rom, video=args.search_plugin) as pool:
                 res, repairs = search(lambda p, st: PoolRunner(pool, args.scorer, targets, p, st))
         else:
             res, repairs = search(lambda p, st: LocalRunner(emu, args.scorer, targets, p, st))
     elif args.workers > 1:
-        with EmulatorPool(args.workers, rom) as pool, \
+        with EmulatorPool(args.workers, rom, video=args.search_plugin) as pool, \
                 PoolRunner(pool, args.scorer, targets, params, start) as runner:
             res = run(runner, start, start_hash, n, params, progress)
     else:
@@ -124,7 +124,8 @@ def cmd_search(args) -> None:
             f.write(json.dumps(asdict(s)) + "\n")
     emu.close()
 
-    summary = [f"scorer {args.scorer}, beam {args.beam}, lookahead {args.lookahead}, workers {args.workers}",
+    summary = [f"scorer {args.scorer} ({args.search_plugin}), beam {args.beam}, "
+              f"lookahead {args.lookahead}, workers {args.workers}",
                f"wall time               {wall:.1f} s ({wall / n * 1000:.0f} ms/poll), {res.evals} evaluations",
                *rep.lines(),
                f"m64 replays from power-on to the same final state: {e2e} (equivalent state: {e2e_equiv})"]
@@ -153,6 +154,9 @@ def main(argv=None) -> None:
     p.add_argument("--lookahead", type=int, default=3)
     p.add_argument("--polls", type=int, default=0)
     p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--search-plugin", default="rice", choices=["rice", "glide64mk2"],
+                   help="graphics plugin the search itself renders with (pixel scorer only; "
+                        "PLAN.md 10.2 rung 5 sets this to differ from render-gt's --video-plugin)")
     p.add_argument("--repair", action="store_true",
                    help="desync detection + windowed repair (tasx/repair.py, PLAN.md 5.7)")
     p.add_argument("--repair-threshold", type=float, default=0.5,
