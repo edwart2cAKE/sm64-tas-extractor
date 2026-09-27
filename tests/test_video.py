@@ -189,3 +189,38 @@ def test_in_sync_distance_is_zero_after_loads(emu, ingame):
         emu.set_input(inputs[i])
         emu.advance_poll()
         assert sc.distance(emu, g) == 0.0
+
+
+def test_paired_t():
+    from tasx.align.timemap import paired_t
+
+    best = {k: 1.0 for k in range(20)}
+    assert paired_t(best, {k: 1.5 for k in range(20)}) == float("inf")      # worse everywhere, same amount
+    assert paired_t(best, dict(best)) == 0.0                                 # identical
+    rng = np.random.default_rng(0)
+    noisy = {k: 1.0 + rng.normal(0, 1.0) for k in range(20)}                 # not consistently worse
+    assert abs(paired_t(best, noisy)) < 3.0
+    clear = {k: 1.5 + rng.normal(0, 0.1) for k in range(20)}                 # consistently worse
+    assert paired_t(best, clear) > 10.0
+    assert np.isnan(paired_t({0: 1.0}, {0: 2.0}))                            # too few common keys
+
+
+def test_polish_geometry_recovers_a_half_pixel_shift():
+    """A textured frame rendered half a pixel off: polish_geometry, started at the
+    identity box, moves to the shift that makes the resampled video match."""
+    import cv2
+    from tasx.align.calibrate import polish_geometry
+    from tasx.observe import frame_features
+    from tasx.video.features import Geometry
+
+    rng = np.random.default_rng(1)
+    base = cv2.resize(rng.integers(0, 256, (60, 80, 3)).astype(np.float32), (640, 480),
+                      interpolation=cv2.INTER_CUBIC)
+    base = np.clip(base, 0, 255).astype(np.uint8)
+    # the "video" shows the emulator picture moved by (-0.5, -0.5) video pixels
+    M = np.array([[1, 0, -0.5], [0, 1, -0.5]], np.float32)
+    video = cv2.warpAffine(base, M, (640, 480), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    g, c0, c1 = polish_geometry([video], [frame_features(base)], Geometry.identity())
+    assert c1 < 0.5 * c0
+    assert abs(g.x + 0.5) <= 0.2 and abs(g.y + 0.5) <= 0.2
+    assert abs(g.w - 640) <= 1.0 and abs(g.h - 480) <= 1.0

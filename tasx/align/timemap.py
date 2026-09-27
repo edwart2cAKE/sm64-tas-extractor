@@ -119,8 +119,31 @@ def offset_costs(rel: np.ndarray, vfeats: np.ndarray, ref: dict[int, np.ndarray]
     return out
 
 
+def vi_costs(tm: TimeMap, pts: np.ndarray, vfeats: np.ndarray, ref: dict[int, np.ndarray]) -> dict[int, float]:
+    """VI -> full pixel distance between the reference frame and the video frame mapped there."""
+    idx = video_frame_for_vi(tm, pts)
+    return {v: pixel_distance(vfeats[idx[v]], f) for v, f in ref.items() if v in idx}
+
+
 def full_cost(tm: TimeMap, pts: np.ndarray, vfeats: np.ndarray, ref: dict[int, np.ndarray]) -> tuple[float, int]:
     """Mean full pixel distance between reference VIs and the video frames mapped there."""
-    idx = video_frame_for_vi(tm, pts)
-    ds = [pixel_distance(vfeats[idx[v]], f) for v, f in ref.items() if v in idx]
+    ds = list(vi_costs(tm, pts, vfeats, ref).values())
     return (float(np.mean(ds)) if ds else float("inf")), len(ds)
+
+
+def paired_t(best: dict, other: dict) -> float:
+    """How clearly ``other`` is worse than ``best``: paired t statistic of
+    ``other - best`` over their common keys (``inf`` if it is worse on every key
+    by the same amount, ``nan`` with fewer than 2 common keys). Unlike a ratio of
+    mean costs it stays meaningful when both costs sit on a nonzero floor (for
+    example a video from another graphics plugin)."""
+    keys = sorted(set(best) & set(other))
+    if len(keys) < 2:
+        return float("nan")
+    d = np.array([other[k] - best[k] for k in keys], np.float64)
+    if not np.all(np.isfinite(d)):
+        return float("inf")
+    sd = float(d.std(ddof=1))
+    if sd == 0.0:
+        return float("inf") if d.mean() > 0 else 0.0
+    return float(d.mean() / (sd / np.sqrt(len(d))))

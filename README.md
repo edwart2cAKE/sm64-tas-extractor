@@ -492,8 +492,9 @@ default). New flags: `tasx render-gt --video-plugin`, and `--search-plugin` on
 `tasx calibrate` and `tasx search`.
 
 ```sh
-tasx render-gt runs/basic --video-plugin glide64mk2 -o runs/basic/video/gt60_glide.mkv
-tasx calibrate runs/basic/video/gt60_glide.mkv --search-plugin rice --check-gt runs/basic
+tasx render-gt runs/basic --power-on --video-plugin glide64mk2 -o runs/basic/video/gt60_poweron_glide.mkv
+tasx calibrate runs/basic/video/gt60_poweron_glide.mkv --mode power-on --search-plugin rice --check-gt runs/basic
+tasx search runs/basic --video runs/basic/video/gt60_poweron_glide.mkv --polls 45 --beam 8 --workers 12
 ```
 
 **Same game, different pixels.** Replaying the Rice-recorded ground truth
@@ -526,14 +527,40 @@ plugins using different pixel-centre conventions. Colour barely matters,
 because the gray feature is normalised per frame. The remaining ~1.26 is real
 rendering difference (filtering, shading).
 
-**Calibration fails.** It picks `vi0` 3788 instead of 3790 (one poll off),
-with margin ×1.0 (no confidence; Rice→Rice gets ×1108). The clip opens with
-Mario standing still, so frames one poll apart differ by as little as 0.085,
-far below the plugin floor. At that wrong offset, ECC also finds the wrong
-geometry (x = +1.1, y = −0.7 instead of −0.5, −0.5). It does report the low
-margin, so the failure is detectable. A fix needs to align on a stretch with
-motion, or reject low margins; the geometry search should also include
-half-pixel offsets.
+**Calibration: `state` mode can't pin the offset across plugins, `power-on`
+mode can.** In `state` mode (video starts at the savestate), "the video
+starts one poll late" and "the player started running one poll earlier"
+give almost the same frames. Only content on its own clock (idle animation,
+scenery) differs: 0.065 on average over the clip (`runs/calib_confound.py`).
+Against glide the true offset beats the shifted one only weakly (paired t
+1.9 on polls 0–60, 2.7 over the clip), so no fitting window pins it; the
+glide `state` calibration picks 3788 instead of 3790. The intro before the
+title screen takes no input and changes every VI, so `power-on` mode has no
+such confound. glide also goes through the intro and menus with identical
+timing, so its power-on video calibrates to vi0 1 (correct), paired t 11.0,
+ECC geometry (−0.1, 0.1, 638.9, 478.6), and a distance to the ground-truth
+gameplay frames of 1.199, better than the hand-found half-pixel shift (1.258).
+
+What changed in `tasx/align/calibrate.py`:
+- **Ambiguity is reported, not resolved by noise.** Each offset is compared
+  with its closest non-equivalent rival by a paired per-VI t statistic
+  (`Calibration.align_t`) and by the cost ratio (`align_margin`). A rival is
+  tied only if it fails both: t < 3 *and* ratio < ×3. With a zero floor the
+  true offset reproduces the video exactly, so the ratio is decisive even
+  when 8 polls give t little power (Rice `state` mode: t 2.6, ratio ×1108).
+  With a floor the ratio collapses and t decides. Ties are recorded
+  (`ambiguous`, `tied`), `calibrate` prints them, and `tasx search --video`
+  warns. glide `state` mode is now flagged "AMBIGUOUS, tied with vi0
+  [3790, 3791]" and recommends `--mode power-on`.
+- **Geometry polish** (`polish_geometry`): coordinate descent on (x, y, w, h)
+  over the scorer's own feature distance, after ECC. It fixes what the
+  lit-area box misses. The box assumes Rice's 639 lit columns; glide lights
+  640, which gives w = 641. It is also a fallback when ECC fails. It runs
+  only in `power-on` mode: in `state` mode the synced reference comes from
+  the approximate greedy input fit, and fitting geometry to it moved a
+  correct box off-true (caught by `test_render_and_calibrate_state_start`).
+- **Regression:** recalibrating all 10 earlier rung videos gives identical
+  vi0 and geometry, and no ambiguity flags.
 
 **Perception check** (`runs/rung5_discrim.py [TARGET.npy]`, correct alignment
 given): at sampled polls, true input vs near misses over the search's 3-poll
@@ -562,6 +589,7 @@ are the glide frames, uncorrected and corrected:
 | A. Rice target, Rice search (fresh baseline) | 100% | never | 0.00 / 0.000 | – |
 | B. glide target (uncorrected), Rice search | 22.2% | poll 10 | 2.46 / 1.258 | 68.9% |
 | C. glide target (corrected), Rice search | 42.2% | poll 19 | **0.61 / 0.346** | 95.6% |
+| D. **end to end**: glide power-on video → `calibrate --mode power-on` → `search --video` | 22.2% | poll 10 | 0.74 / 0.449 | 93.3% |
 
 In both B and C, every action and every button matched on all 45 polls. The
 misses are all the same kind: a stick a few degrees off at the start of a
@@ -577,15 +605,18 @@ of raw inputs identical, position within 0.61 units over 45 polls. That only
 holds once the half-pixel misregistration is corrected; uncorrected, fine
 stick direction is close to a coin flip. What remains is a ~1° stick
 ambiguity at the start of straight run-ups, which leaves sub-unit offsets the
-scorer can't see. Open questions, in order:
-1. Robust calibration under a nonzero floor. This is the blocker for running
-   rung 5 end to end from the video file: align on a stretch with motion,
-   reject low margins, and search half-pixel offsets.
-2. Does the small offset stay small over longer windows, or compound into a
+scorer can't see. Run D shows the same end to end from the video file, with
+automatic calibration: position within 0.74 units, 93.3% of raw inputs
+identical. Open questions:
+1. Does the small offset stay small over longer windows, or compound into a
    visible divergence (for example at a ledge or wall)?
-3. Finer perception for the remaining ~1° ambiguity: higher-resolution
+2. Finer perception for the remaining ~1° ambiguity: higher-resolution
    features around Mario, or a RAM-projected Mario-position prior
    (PLAN.md 3.4).
+3. Videos that start mid-game with a floor (real footage from another
+   emulator) have no input-free stretch to calibrate on. `state` mode
+   flags them as ambiguous; resolving them needs a longer joint fit of
+   offset and inputs, or accepting either offset.
 
 ### Testing note
 

@@ -119,7 +119,8 @@ def cmd_calibrate(args) -> None:
     cal.save(out)
     print(f"wrote {out}: vi0 {cal.vi0}, fps {cal.fps}, phase {cal.phase}, "
           f"geometry ({cal.geometry.x:.1f}, {cal.geometry.y:.1f}, {cal.geometry.w:.1f}, {cal.geometry.h:.1f}), "
-          f"synced distance {cal.align_cost:.4f}, margin x{cal.align_margin:.1f}")
+          f"synced distance {cal.align_cost:.4f}, margin x{cal.align_margin:.1f}, paired t {cal.align_t:.1f}"
+          + (f" -- AMBIGUOUS, tied with vi0 {cal.tied}" if cal.ambiguous else ""))
     if args.check_gt:
         from ..align.calibrate import targets_from_video
 
@@ -143,6 +144,9 @@ def video_search_targets(args, run_dir: Path, gt: dict, n: int, lookahead: int) 
     missing = [int(v) for v in vis[:n] if int(v) not in tg]
     print(f"video targets: {len(tg)} VIs from {video.name} (vi0 {cal.vi0}, fps {cal.fps}); "
           f"{len(missing)} of {n} poll VIs without a frame", flush=True)
+    if getattr(cal, "ambiguous", False):
+        print(f"WARNING: the calibration's offset is ambiguous (vi0 {cal.vi0} vs {cal.tied}, "
+              f"paired t {cal.align_t:.1f}); results may be shifted by a poll", flush=True)
     if not args.out:
         args.out = str(run_dir / f"result_pixel_video_{video.stem}")
     return tg

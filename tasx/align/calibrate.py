@@ -43,11 +43,22 @@ from ..sm64.stick import stick_table
 from ..video.features import (ColorModel, Geometry, _cv2, duplicates, features,
                               load_thumbnails)
 from ..video.reader import iter_frames, probe
-from .timemap import (TimeMap, frame_vis_rel, full_cost, offset_costs, video_frame_for_vi,
+from .timemap import (TimeMap, frame_vis_rel, offset_costs, paired_t, vi_costs, video_frame_for_vi,
                       video_targets)
 
-# the SM64 viewport inside the 640x480 emulator frame: x0, y0, x1, y1 (exclusive)
+# the SM64 viewport inside the 640x480 emulator frame: x0, y0, x1, y1 (exclusive).
+# This is Rice's lit area; other plugins light a slightly different one (glide64mk2
+# lights all 640 columns), so the box only initialises the geometry, and
+# polish_geometry() refines it on the synced frames.
 EMU_VIEW = (0, 16, 639, 464)
+# A rival offset ties with the chosen one only if it fails BOTH tests: not
+# consistently worse (paired t < AMBIGUOUS_T) and not much worse (its cost <
+# CLEAR_RATIO x the chosen cost). With a zero floor (same plugin) the true offset
+# reproduces the video exactly, so any rival residual is decisive even when 8 polls
+# give t little power (t ~ 2.6, ratio ~ x1000). With a floor (another plugin) the
+# ratio collapses toward 1 and t decides.
+AMBIGUOUS_T = 3.0
+CLEAR_RATIO = 3.0
 
 
 @dataclass
@@ -66,6 +77,13 @@ class Calibration:
     phase: Optional[int] = None     # parity of the frames' VIs (30 fps videos)
     align_cost: float = 0.0         # mean pixel distance at the chosen offset
     align_margin: float = 0.0       # cost of the best non-equivalent offset / best cost
+    # paired t statistic of (closest non-equivalent rival - chosen) over the scored
+    # VIs/polls. Unlike align_margin it holds up when both costs sit on a floor
+    # (another plugin, compression). A rival is tied when it fails both this and
+    # the ratio test (see AMBIGUOUS_T / CLEAR_RATIO).
+    align_t: Optional[float] = None
+    ambiguous: bool = False
+    tied: list = field(default_factory=list)     # rival vi0s that tie with the chosen one
     ecc: Optional[float] = None     # ECC correlation of the geometry refinement
     duplicates: int = 0
     bbox: list = field(default_factory=list)
@@ -173,6 +191,39 @@ def refine_geometry_ecc(video_frame: np.ndarray, emu_frame: np.ndarray, geom: Ge
     return g, float(cc)
 
 
+def polish_geometry(vids: list[np.ndarray], targets: list[np.ndarray], geom: Geometry,
+                    rounds: int = 4) -> tuple[Geometry, float, float]:
+    """Coordinate descent on (x, y, w, h) that minimises the mean feature distance
+    between the resampled video frames ``vids`` and the synced emulator features
+    ``targets``. It optimises exactly what the scorer compares, so it catches what
+    the lit-area box misses (another plugin's viewport, a half-pixel
+    pixel-centre offset) and works when ECC doesn't converge.
+    Returns (geometry, cost before, cost after)."""
+    scale = geom.w / EMU_W
+
+    def cost(p):
+        g = Geometry(*p)
+        return float(np.mean([pixel_distance(features_from_small(g.to_emu(v)), t)
+                              for v, t in zip(vids, targets)]))
+
+    p = [geom.x, geom.y, geom.w, geom.h]
+    c0 = best = cost(p)
+    steps = [0.5 * scale, 0.5 * scale, 1.0 * scale, 1.0 * scale]
+    for _ in range(rounds):
+        for i in range(4):
+            for sgn in (+1, -1):
+                while True:
+                    q = list(p)
+                    q[i] += sgn * steps[i]
+                    c = cost(q)
+                    if c < best - 1e-6:
+                        p, best = q, c
+                    else:
+                        break
+        steps = [s / 2 for s in steps]
+    return Geometry(*p), c0, best
+
+
 # ---------------------------------------------------------------------------
 # colour
 
@@ -230,10 +281,11 @@ def rollout_power_on(emu, n_vis: int) -> dict[int, np.ndarray]:
 
 
 def greedy_fit(emu, start: SaveState, targets: dict[int, np.ndarray], polls: int = 8,
-               yaws: int = 16) -> tuple[float, dict[int, np.ndarray]]:
+               yaws: int = 16) -> tuple[float, dict[int, np.ndarray], dict[int, float]]:
     """Fit the first ``polls`` inputs greedily (one poll at a time, small candidate
     set) against ``targets``. Returns (mean best distance, VI -> emulator frame
-    of the fitted path). ``inf`` if the targets don't cover the polls."""
+    of the fitted path, poll index -> best distance). ``inf`` if the targets
+    don't cover the polls."""
     g = SM64(emu)
     warm_up_renderer(emu, start)
     T = stick_table(emu.rdram)
@@ -254,7 +306,7 @@ def greedy_fit(emu, start: SaveState, targets: dict[int, np.ndarray], polls: int
             emu.advance_poll()
             d = sc.distance(emu, g)
             if d is None:
-                return float("inf"), frames
+                return float("inf"), frames, dict(enumerate(ds))
             if d < best_d:
                 best, best_d = c, d
         emu.load_state(state)
@@ -263,7 +315,7 @@ def greedy_fit(emu, start: SaveState, targets: dict[int, np.ndarray], polls: int
         frames[emu.vi_count] = emu.get_frame()
         state = emu.save_state()
         ds.append(best_d)
-    return float(np.mean(ds)), frames
+    return float(np.mean(ds)), frames, dict(enumerate(ds))
 
 
 # ---------------------------------------------------------------------------
@@ -322,27 +374,43 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
     log("coarse offsets (cost, vi0, overlap): " + ", ".join(f"({c:.4f}, {v}, {n})" for c, v, n in top))
     if mode == "state":
         scored = []
-        for _, vi0, _ in top:
-            tm = TimeMap(vi0, float(pts[0]))
+        for _, v0, _ in top:
+            tm = TimeMap(v0, float(pts[0]))
             tg = video_targets(tm, pts, feats, vi_min=start.vi_count)
-            d, fr = greedy_fit(emu, start, tg)
-            scored.append((d, vi0, fr))
-            log(f"  vi0 {vi0}: greedy fit distance {d:.4f}")
+            d, fr, per = greedy_fit(emu, start, tg)
+            scored.append((d, v0, fr, per))
+            log(f"  vi0 {v0}: greedy fit distance {d:.4f}")
         scored.sort(key=lambda t: t[0])
-        best_cost, vi0, synced = scored[0]
-        others = [s[0] for s in scored[1:] if abs(s[1] - vi0) >= 2]
+        best_cost, vi0, synced, best_per = scored[0]
     else:
         scored = []
         for _, v0, _ in top:
-            c, n = full_cost(TimeMap(v0, float(pts[0])), pts, feats, ref)
-            scored.append((c, v0))
-        scored.sort()
-        best_cost, vi0 = scored[0]
-        others = [s[0] for s in scored[1:] if abs(s[1] - vi0) >= 2]
+            per = vi_costs(TimeMap(v0, float(pts[0])), pts, feats, ref)
+            c = float(np.mean(list(per.values()))) if per else float("inf")
+            scored.append((c, v0, None, per))
+        scored.sort(key=lambda t: t[0])
+        best_cost, vi0, _, best_per = scored[0]
         synced = ref_frames
+    # rivals: offsets that are not equivalent to the chosen one (a 60 fps vi0 +- 1
+    # can show the identical picture, since SM64 renders every 2 VIs)
+    rivals = [(s[1], s[0], s[3]) for s in scored[1:] if abs(s[1] - vi0) >= 2 and np.isfinite(s[0])]
+    others = [c for _, c, _ in rivals]
     margin = (min(others) / max(best_cost, 1e-3)) if others else float("inf")
+    ts = [(v, paired_t(best_per, per), c / max(best_cost, 1e-3)) for v, c, per in rivals]
+    ts = [(v, t, r) for v, t, r in ts if not np.isnan(t)]
+    align_t = min((t for _, t, _ in ts), default=float("inf"))
+    tied = sorted(v for v, t, r in ts if t < AMBIGUOUS_T and r < CLEAR_RATIO)
+    ambiguous = bool(tied)
     tm = TimeMap(vi0, float(pts[0]))
-    log(f"vi0 = {vi0} (video frame 0), cost {best_cost:.4f}, next non-equivalent offset x{margin:.1f}")
+    log(f"vi0 = {vi0} (video frame 0), cost {best_cost:.4f}, next non-equivalent offset x{margin:.1f}, "
+        f"paired t {align_t:.1f}")
+    if ambiguous:
+        msg = (f"AMBIGUOUS offset: vi0 {vi0} is not clearly better than {tied} "
+               f"(paired t < {AMBIGUOUS_T} and cost ratio < x{CLEAR_RATIO}). "
+               + ("In state mode a shifted offset can be explained by the player acting a poll "
+                  "earlier or later; calibrate from a power-on video (--mode power-on) instead."
+                  if mode == "state" else "The video may not match this emulator setup."))
+        notes.append(msg)
 
     # 5. geometry refinement (ECC) on the synced frames with the most texture
     vmap = video_frame_for_vi(tm, pts)
@@ -377,6 +445,25 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
         else:
             notes.append("ECC did not converge: " + ", ".join(f"{cc:.3f}" for _, cc in res))
 
+    # 5b. polish the geometry on the scorer's own distance (see polish_geometry).
+    # Power-on only: there the synced reference (the intro) takes no input, so it
+    # is exact. In state mode it comes from the greedy input fit and is only
+    # approximate, and fitting geometry to it would move a correct box off-true.
+    if geometry is None and mode == "power-on":
+        vmap = video_frame_for_vi(tm, pts)
+        ppairs = sorted(((v, vmap[v]) for v in synced if v in vmap and synced[v].std() > 20),
+                        key=lambda p: -float(synced[p[0]].std()))[:12]
+        if ppairs:
+            vids = _decode_frames(video, {k for _, k in ppairs})
+            new, c0, c1 = polish_geometry([vids[k] for _, k in ppairs],
+                                          [frame_features(synced[v]) for v, _ in ppairs], geom)
+            if c1 < 0.99 * c0:
+                log(f"geometry polish: x={new.x:.2f} y={new.y:.2f} w={new.w:.2f} h={new.h:.2f} "
+                    f"(synced distance {c0:.4f} -> {c1:.4f})")
+                geom = new
+                pts, small = load_thumbnails(video, geom, cache_dir)
+                feats = features(small)
+
     # 6. colour
     vmap = video_frame_for_vi(tm, pts)
     cpairs = [(v, vmap[v]) for v in synced if v in vmap]
@@ -401,9 +488,12 @@ def calibrate(video: "str | Path", emu, start: Optional[SaveState] = None, mode:
         log("note: " + n)
     dup = duplicates(small)
     phase = int(vi0 % 2) if fps < 45 else None
-    return Calibration(str(video), info.width, info.height, len(pts), round(fps, 3), geom, color,
-                       int(vi0), float(pts[0]), 60.0, mode, phase, float(best_cost), float(margin),
-                       ecc_cc, int(dup.sum()), list(bbox), notes)
+    return Calibration(video=str(video), width=info.width, height=info.height, frames=len(pts),
+                       fps=round(fps, 3), geometry=geom, color=color, vi0=int(vi0), t0=float(pts[0]),
+                       rate=60.0, mode=mode, phase=phase, align_cost=float(best_cost),
+                       align_margin=float(margin), align_t=float(align_t), ambiguous=ambiguous,
+                       tied=[int(v) for v in tied], ecc=ecc_cc, duplicates=int(dup.sum()),
+                       bbox=list(bbox), notes=notes)
 
 
 def targets_from_video(video: "str | Path", cal: Calibration, vi_min=None, vi_max=None,
