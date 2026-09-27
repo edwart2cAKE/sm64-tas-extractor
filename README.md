@@ -688,8 +688,10 @@ frames:
   videos have no `v + 1` frame, so the rule is off there.
 - **No effect on earlier rungs:** it changes no poll-VI target on any of
   them.
-- **Duplicate detection uses the mask**, since a timer that changes every VI
-  would otherwise hide every repeat.
+- **Duplicate detection uses the mask.** Here that isn't needed: the test
+  averages over the whole frame, so a few changed timer digits barely move it,
+  and run C still found every repeat without a mask. A larger overlay could
+  push a repeat over the threshold, though.
 - **Perception check** (`runs/rung6_perception.py`: masked video targets vs
   masked features decoded from the clean video): 271 of 271 poll VIs exact.
   Before the rule, polls 14 and 30 (the stale frames) were off.
@@ -701,19 +703,19 @@ frames:
 | baseline: clean video (rung 5 run A) | 100% | never | 0.00 / 0.000 | – |
 | A. mask, no stale-frame rule | 86.7% | poll 39 (diverges at poll 30) | 0.92 / 0.090 | 93.3% |
 | **B. mask + stale-frame rule (the rung-6 setup)** | **100%** | **never** | **0.00 / 0.000** | **100%** |
-| C. no mask (so no duplicate detection either) | 100% | never | 0.00 / 0.000 | 100% |
+| C. no mask (stale-frame rule still on) | 100% | never | 0.00 / 0.000 | 100% |
 
 What the runs show:
-- **Stale frames are a near-tie hazard.** In A, the stale frame at poll 30
-  tipped the search to a half-strength stick, `(0, 61)`: slowing Mario matches
-  a frame that's one poll behind. That changed hidden state (the running
-  animation) and caused small stick compensations from poll 39. In C the same
-  stale frame didn't tip it. B removes the hazard at the source, because with
-  the rule the targets at every poll VI are exact.
-- **On a zero-floor video the overlays alone don't mislead the search (C).**
-  Every candidate is missing the same overlay, so it adds almost the same
-  distance to all of them. What the mask buys here is exact targets and
-  duplicate detection.
+- **A vs B isolates the stale-frame rule.** Without it (A), the search
+  diverged exactly at the stale frame at poll 30: it chose a half-strength
+  stick, `(0, 61)`, because slowing Mario matches a frame that's one poll
+  behind. That changed hidden state (the running animation) and caused small
+  stick compensations from poll 39. With the rule (B), the targets at every
+  poll VI are exact and the run is recovered completely.
+- **B vs C isolates the mask.** On a zero-floor video it makes no difference:
+  every candidate is missing the same overlay, so it adds almost the same
+  distance to all of them. What the mask buys here is exact targets (synced
+  distance 0).
 - **Open:** whether overlays matter once there *is* a floor (overlays on
   another plugin's or real footage), where they could combine with it.
 - **Open:** repeats in 30 fps and VFR videos (encoders that drop SM64's
