@@ -15,12 +15,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from pym64 import Input, SaveState
+from pym64 import Button, Input, SaveState
 
 from .sm64.stick import FULL_MAG
 
 YAW_STEPS = (512, 128, 32)          # relative-yaw rotations tried per segment (both signs)
 MAG_STEPS = (4.0, 1.0)              # magnitude changes tried per segment (both signs)
+TOGGLES = (Button.A, Button.B, Button.Z)    # per-poll mode: buttons toggled on one poll
 
 
 @dataclass
@@ -45,8 +46,11 @@ class Replayer:
     """Replays input sequences from a start state in one emulator, with a
     savestate every ``every`` polls of the current sequence."""
 
-    def __init__(self, emu, g, scorer, start: SaveState, every: int = 8):
+    def __init__(self, emu, g, scorer, start: SaveState, every: int = 8, missing: float = 0.0):
         self.emu, self.g, self.scorer, self.start, self.every = emu, g, scorer, start, every
+        # cost of a poll without a distance (no target at its VI, stale frame): the
+        # clip value, so that dropping a poll (a lag shift) never counts as a gain
+        self.missing = missing
         self.ck: dict[int, SaveState] = {}
         self.seq: list[int] = []
 
@@ -81,15 +85,18 @@ class Replayer:
             self.emu.set_input(raws[i])
             self.emu.advance_poll()
             d = self.scorer.distance(self.emu, self.g)
-            if d is not None:
-                tot += d
+            tot += self.missing if d is None else d
         return tot
 
 
-def _variants(T, raws: list[int], s: int, e: int):
+def _variants(T, raws: list[int], s: int, e: int, per_poll: bool = False):
     """(description, first changed poll, new sequence) for segment [s, e)."""
     inp = Input.from_value(raws[s])
     out = []
+    if per_poll:
+        for b in TOGGLES:
+            v = Input(inp.buttons ^ b, inp.x, inp.y).value
+            out.append((f"toggle {b.name}", s, raws[:s] + [v] * (e - s) + raws[e:]))
     if (inp.x, inp.y) != (0, 0):
         rel, mag = T.describe(inp.x, inp.y)
         for dy in YAW_STEPS:
@@ -106,7 +113,7 @@ def _variants(T, raws: list[int], s: int, e: int):
                     if (x, y) != (inp.x, inp.y):
                         v = Input(inp.buttons, x, y).value
                         out.append((f"mag {m - mag:+.1f}", s, raws[:s] + [v] * (e - s) + raws[e:]))
-    if s > 0:       # start one poll earlier / later (the neighbouring segment gives or takes a poll)
+    if s > 0 and not per_poll:  # start one poll earlier / later (the neighbour gives or takes a poll)
         out.append(("start -1", s - 1, raws[:s - 1] + [raws[s]] + raws[s:]))
         if e - s > 1:
             out.append(("start +1", s, raws[:s] + [raws[s - 1]] + raws[s + 1:]))
@@ -116,9 +123,12 @@ def _variants(T, raws: list[int], s: int, e: int):
 
 
 def polish(rep: Replayer, T, raws: list[int], horizon: int = 30, sweeps: int = 2,
-           lo: int = 0, hi: Optional[int] = None,
+           lo: int = 0, hi: Optional[int] = None, end: Optional[int] = None, per_poll: bool = False,
            progress: Optional[Callable[[PolishLog], None]] = None) -> tuple[list[int], list[PolishLog]]:
-    """Coordinate descent over the segments that start in [lo, hi)."""
+    """Coordinate descent over the segments that start in [lo, hi). Each change is
+    judged by the total distance up to ``end`` (default: ``horizon`` polls past the
+    segment). ``per_poll``: every poll is its own segment, and button toggles on
+    one poll are tried too."""
     raws = list(raws)
     n = len(raws)
     hi = n if hi is None else hi
@@ -128,14 +138,15 @@ def polish(rep: Replayer, T, raws: list[int], horizon: int = 30, sweeps: int = 2
         changed = False
         i = 0
         while True:
-            segs = [sg for sg in segments(raws) if lo <= sg[0] < hi]
+            segs = ([(t, t + 1) for t in range(lo, hi)] if per_poll
+                    else [sg for sg in segments(raws) if lo <= sg[0] < hi])
             if i >= len(segs):
                 break
             s, e = segs[i]
             i += 1
-            b = min(n, e + horizon)
+            b = min(n, e + horizon) if end is None else end
             best = None
-            for desc, first, cand in _variants(T, raws, s, e):
+            for desc, first, cand in _variants(T, raws, s, e, per_poll):
                 a = first
                 base = rep.cost(a, raws, b)
                 c = rep.cost(a, cand, b)

@@ -1173,6 +1173,24 @@ The objective itself is sound:
 The next step is an optimiser that adjusts many polls jointly against that
 long-horizon total.
 
+**Joint optimisers (tried after this, none helped).** All start from
+`full_v2`. The scripts are in `runs/rung7/`, and `tasx/polish.py` gained a
+per-poll mode.
+
+| attempt | result |
+|---|---|
+| **per-poll coordinate descent** over polls 8–45, judged up to poll 50 | local optimum: 262.2 → 261.9 over polls 0–49 (true inputs: 249.3) |
+| **CMA-ES over a smooth yaw-offset curve** (knots every 2 polls, 23 dims) over polls 0–43, judged up to poll 46 | 238.7 → 230.1, *below* the true inputs' 230.8, but still lands late at poll 45: the late landing costs only ~1.4, so noise fitting over 45 polls wins |
+| **the same, judged up to poll 56,** with the later inputs allowed to shift a poll earlier or later | stalls at 294.9 (true inputs: 275.8): an on-time landing needs landing, dive timing and dive direction to change together |
+| **projection test:** the truth's per-poll yaw with v2's buttons and magnitudes | lands late: the yaw curve alone is the wrong parameter family |
+| **wide position-diverse beam** (24 + 8 nodes, 2-unit cells) from `pass3`'s state at poll 28, where it was 2 units off | drifted to 24 units off, then lost the run at poll 43: with little real signal, more variety gave the encode's noise more wrong paths to pick from |
+
+The limit is what the video can resolve. A position error of a few units
+during polls 28–37 decides a landing at poll 45 that the encode can barely
+separate. What's left to try is getting more signal out of the video: a
+renderer closer to glN64, which recorded the encode (the ~4.2 gap to the
+encode is the noise floor), or a crop around Mario and the camera's focus.
+
 ### Testing note
 
 `.venv/bin/python -m pytest tests pym64/tests -q` fails at collection with
