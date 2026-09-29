@@ -131,10 +131,11 @@ def pixel_distance(a: np.ndarray, b: np.ndarray) -> float:
 class Scorer:
     """Distance between the emulator's current output and the target at the same VI."""
 
-    def __init__(self, kind: str, targets: dict[int, np.ndarray]):
+    def __init__(self, kind: str, targets: dict[int, np.ndarray], clip: "float | None" = None):
         if kind not in ("ram", "pixel"):
             raise ValueError(kind)
         self.kind = kind
+        self.clip = clip                    # cap on one poll's distance (None = no cap)
         self.targets = targets
         self.keep = getattr(targets, "keep", None)     # see Targets
 
@@ -155,4 +156,5 @@ class Scorer:
         obs = self.observe(emu, g)
         if obs is None:
             return None
-        return ram_distance(obs, tgt) if self.kind == "ram" else pixel_distance(obs, tgt)
+        d = ram_distance(obs, tgt) if self.kind == "ram" else pixel_distance(obs, tgt)
+        return d if self.clip is None else min(d, self.clip)

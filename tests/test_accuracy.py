@@ -187,3 +187,29 @@ def test_repair_search_runs_end_to_end(emu, ingame):
     assert err(inputs) <= err(plain.best.inputs()) + 1e-6
     for r in repairs:
         assert r.start < r.end and r.chosen in ("old", "level1", "level2")
+
+
+def test_desync_threshold_relative_trigger():
+    """Pixel scorer: steady floor ~5, then a jump -> fires; not armed without history;
+    the RAM scorer (relative=None) keeps the absolute threshold."""
+    from tasx.repair import RepairParams, desync_threshold
+    rng = np.random.default_rng(0)
+    rp = RepairParams(relative=3.0)
+    floor = list(5 + rng.normal(0, 0.5, 40))
+    trig = desync_threshold(floor, rp)
+    assert 13 < trig < 17
+    assert np.mean([5.2, 4.9, 5.4]) < trig          # in sync: quiet
+    assert np.mean([21.0, 30.0, 40.0]) > trig        # derailed: fires
+    assert desync_threshold(floor[:5], rp) == float("inf")
+    assert desync_threshold([0.0] * 40, rp) == rp.abs_min   # same plugin: floor 0 -> absolute minimum
+    assert desync_threshold(floor, RepairParams()) == 0.5    # RAM scorer: unchanged
+
+
+def test_desync_threshold_ignores_a_slow_creep():
+    """A derailment that creeps up must not drag the baseline with it."""
+    from tasx.repair import RepairParams, desync_threshold
+    rp = RepairParams(relative=3.0)
+    history = [5.0] * 200 + list(np.linspace(5, 20, 40))
+    trig = desync_threshold(history, rp)
+    assert abs(trig - 15.0) < 0.5
+    assert np.mean([21.0, 22.0, 23.0]) > trig

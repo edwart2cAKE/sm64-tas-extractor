@@ -1006,6 +1006,173 @@ Open items, in order:
 - finer perception around Mario (PLAN.md 3.4);
 - time-ranged overlay masks.
 
+### Desync repair for the pixel scorer (2026-09-27)
+
+`--repair` used to fire when the mean best distance over the last 3 polls
+exceeded 0.5. That's the RAM scale, where in-sync means exactly 0. A pixel
+distance sits on a per-video floor: ~0 for the same plugin, ~1.3 for glide,
+~5 on the rung-7 encode. So on a real encode the old threshold fired at every
+cooldown, and on a clean one it could never tell a real desync from noise.
+
+**The trigger** (`repair.desync_threshold`) for `--scorer pixel`:
+- **Rule.** A desync is the recent 3-poll mean above
+  `max(1.0, factor × baseline)`, with `--repair-factor`, default 3.
+- **Baseline.** The 35th percentile of the best distances in the in-sync
+  history, up to the last 300 polls.
+- **The history carries across repair segments.** It leaves out the window
+  being judged and the polls of any repaired window, and the trigger only arms
+  after 10 polls.
+- **A low quantile over a long history** means a slow derailment can't drag
+  the baseline up with it. In a unit test, 200 polls at 5 followed by a
+  40-poll creep to 20 leave the trigger at 15.
+- **Level 2 (CMA-ES) escalation** compares the window's mean per poll with
+  the trigger, not its total cost.
+- **The RAM scorer is unchanged:** absolute 0.5, the same escalation rule.
+  `--repair-threshold` still forces an absolute threshold for either scorer.
+- **`--max-repairs`** caps the work, since a pixel repair costs minutes.
+
+**`follows the run through poll N`** is a new line in the search report
+(`Report.lost_at`): the first poll where Mario's action differs from the
+ground truth or his position is off by more than 20 units. It makes "how far
+the search tracked the run" objective. It reproduces the hand-read rung-7
+numbers (poll 20, and 42 without camera buttons).
+
+Validation:
+- **RAM mode is unchanged.** In one process, the committed and new
+  `repair.py` produce identical inputs, repair decisions and evaluation counts
+  over a scenario with 4 forced repairs, all resolved by CMA-ES
+  (`runs/repair_equiv.py`).
+- **The 12-worker regression wasn't byte-identical,** because of something
+  that predates this change. The runs differ at depth 2 of the first segment,
+  before any repair code runs (1,239 vs 1,244 evaluations). Two other runs of
+  the same command both give 1,239. So a multi-worker search is
+  *occasionally* not reproducible. The Python scheduler reassembles results
+  in submission order, so the likely source is which worker evaluates which
+  batch: each worker's dynarec keeps its own code cache, and pym64's
+  "invalidate only changed pages" optimisation is the prime suspect.
+  Not investigated further here.
+- **No false positives:** with `--repair`, the rung-5 end-to-end (glide) and
+  rung-6 windows fire **0 repairs** and keep their results (22.2% follows to
+  the end; 100%).
+- **Rung 7 (154-poll window, beam 8, 12 workers): the repair fires, and
+  CMA-ES (level 2) wins every window, but it doesn't recover the run.**
+
+  | run | repairs | follows through | without repair | wall time |
+  |---|---|---|---|---|
+  | default candidates | 7 (first at poll 29, window [9, 39)) | poll 19 | poll 19–20 | 2.6 h (vs 19 min) |
+  | `--no-c-buttons` | 6 (first at poll 56, window [36, 66)) | poll 41 | poll 41–42 | 2.3 h (vs 24 min) |
+  | `--no-c-buttons --repair-back 40`, 80 polls | 2 (first at poll 57, window [17, 67)) | poll 41 | — | — |
+
+  **The scorer is not the limit; the search is.** Replaying the true inputs
+  against the real encode (`runs/rung7/cost_check.py`), the mean per-poll
+  pixel distance over polls 9–38 is **4.95** for the truth, against 16.58
+  for the repaired result. Over polls 20–59 it's **4.43**, against 41.42.
+  The truth is far cheaper, yet no repair window finds it.
+
+  **Likely cause.** Mario/camera RAM differs from poll 1 on: the ~2° facing
+  drift from the first segment. Every repair window starts after that drift,
+  so each one optimises a locally better continuation of a state that's
+  already wrong. The triggers also fire 10–15 polls after the real loss
+  (19 → 29, 41 → 56). A relative threshold of 3× a ~5 floor needs the
+  distance to reach ~15 first.
+  Next steps, not done here:
+  - a repair window that can reach back to the segment start
+  - a lower `--repair-factor`
+  - seeding level 2 from the untouched-intent candidates that follow the
+    run through poll 42
+
+  Follow-up below: tightening the trigger to 1.6× made CMA-ES replace a
+  correct stretch with a lower-pixel-cost wrong one (it followed through
+  poll 15 instead of 31, from the true state at poll 38), so repair is
+  set aside for real encodes.
+
+### Rung 7 extraction: search options and the perception limit (2026-09-28)
+
+**The tools.** Two new diagnostics in `runs/rung7/`:
+- **Coverage probe (`coverage.py`).** Runs from the true state at each poll
+  and asks: does the beam's selection rule (`search.select`) keep a child
+  that stays on the true trajectory? "Stays on" means that, continued with
+  the true inputs for 8 polls, it ends within 3 units in the same action.
+- **Oracle probe (`feasible.py`, `recover.py`).** A RAM-oracle beam, started
+  from a result's own state, shows whether a search could still get back
+  onto the run from there.
+
+New report line: **tracking rate**, the share of polls in the same action
+within 20 units. Unlike `follows the run through`, a slip the run recovers
+from costs only the polls it lasts.
+
+**Search options.** All are off by default, so RAM runs and the earlier
+rungs are unchanged. Each one fixes a failure the coverage probe found:
+
+| option | failure it fixes |
+|---|---|
+| `--pair-toggles` | Z → Z\|B\|A (dive from a long jump) needs two buttons on one poll |
+| `--greedy-slots N` | the crouch at poll 43 has the best frame (4.34 vs 4.90), but the lookahead holds Z without the A that makes it a long jump, so it ranked 90th |
+| `--button-slots N` | the A press at poll 69 is invisible until the B at 70; the right child ranked 46th |
+| `--prior-weight`, `--repeat-prior` | a prior on the pixel scale; the TAS holds one raw stick through a dive slide (polls 56–68) while the encode's noise favours other sticks |
+| `--twin-cap N` | Z\|B\|R, Z\|R, B\|R and Z\|B give the same frame and scores, and took 4 beam nodes |
+| `--press-mags …`, `--mag-refine` | B\|A at stick magnitude ~18 is a different action from full magnitude (poll 103) |
+| `--clip X` | the encode frame at poll 88 is broken (87 even for the true inputs) and swamped the lookaheads |
+| `--pos-grid`, `--bucket-cap` | beam diversity by Mario's position cell |
+| `--pilot RUN/inputs.npy` | a second pass rescoring the top children by rollouts of a previous pass |
+
+With them, from the true state at poll 38, the search follows the run for
+31 polls, where it managed 4 before. Of the 9 polls in 1–145 where the true
+path used to fall out of the beam (55, 69, 70, 74, 80, 83, 86, 89, 103),
+it now misses 4: polls 70 and 74 (the direction of a partial stick, 7–11
+units off) and poll 89 (a stick difference the encode can't see).
+
+**Whole window from poll 0 (`full_v2`):** the result follows the run
+through poll 44 (42 before), with a tracking rate of **32.5%** over 154
+polls (27.9% before). Command:
+
+    tasx --start-cache runs/rung7/win/start.state search runs/rung7/win --scorer pixel \
+      --polls 154 --beam 8 --workers 12 --no-c-buttons --pair-toggles --greedy-slots 4 \
+      --button-slots 4 --prior-weight 0.4 --repeat-prior 0.5 --mag-refine --twin-cap 1 \
+      --clip 25 --press-mags 12 18 24
+
+About 16 s per poll, against 7 s without the options.
+
+**Why it still loses the run at poll 45.** During polls 28–36 Mario drifts
+8–12 units off the true path while in the air, and the encode can't show
+it:
+- **The signal is tiny.** An 8–9-unit error changes the emulator's own
+  frame by about 0.2 in pixel distance, while emulator-versus-encode
+  differences are about 4.2 (`visibility.py`).
+- **At polls 32–37 there's no signal at all:** both positions score the
+  same against the encode.
+- **Finer features don't help.** At 160×120 and 320×240 the encode still
+  separates the two positions by only ~0.1 per poll (`resolution_check.py`).
+
+The drift makes Mario land one poll late at poll 45, and the run is lost
+from there. The RAM oracle shows where it's decided:
+- **Started at poll 28 or earlier,** it lands on time (1.6–3.6 units off).
+- **Started at poll 36,** it lands late too.
+- **After a late landing,** it recovers only briefly: 6 units off by
+  poll 50, then 75 units off in the slide from poll 54.
+
+So the run has to be tracked to within a few units through a stretch the
+encode can't see.
+
+**What didn't work:**
+- **Pilot rollouts,** even with the true inputs as the pilot: changing one
+  poll and then replaying a fixed pilot can't fix a drift that needs
+  corrections over many polls.
+- **Position-diverse buckets:** the drift reached 12 units by poll 35.
+- **The segment polish (`tasx/polish.py`):** rotate or rescale a run of
+  identical inputs, or move its start, when the total distance to the
+  window's end drops. It gains little and compensates instead of
+  converging.
+
+The objective itself is sound:
+- **Polishing from the true inputs stays on them,** within 1.6 units over
+  70 polls (at most 0.7 on nearly every poll).
+- **Over polls 0–49 the true inputs score 249.3,** against 261–263 for
+  every path found.
+
+The next step is an optimiser that adjusts many polls jointly against that
+long-horizon total.
+
 ### Testing note
 
 `.venv/bin/python -m pytest tests pym64/tests -q` fails at collection with

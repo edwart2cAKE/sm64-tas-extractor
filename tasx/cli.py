@@ -76,7 +76,13 @@ def cmd_search(args) -> None:
     params = Params(beam=args.beam, lookahead=args.lookahead, joint_margin=args.joint_margin,
                     extras_margin=None if args.extras_margin < 0 else args.extras_margin,
                     look_margin=args.look_margin, beam_tau=args.beam_tau, beam_min=args.beam_min,
-                    press_c=not args.no_c_buttons)
+                    press_c=not args.no_c_buttons, pair_toggles=args.pair_toggles,
+                    greedy_slots=args.greedy_slots, button_slots=args.button_slots,
+                    repeat_prior=args.repeat_prior, mag_refine=args.mag_refine, twin_cap=args.twin_cap,
+                    clip=args.clip, press_mags=tuple(args.press_mags),
+                    pos_grid=args.pos_grid, bucket_cap=args.bucket_cap,
+                    pilot_horizon=args.pilot_horizon, pilot_weight=args.pilot_weight, pilot_top=args.pilot_top,
+                    **({} if args.prior_weight is None else {"prior_weight": args.prior_weight}))
     rom = _rom(args)
 
     emu = Emulator(rom, video=args.search_plugin)
@@ -88,6 +94,18 @@ def cmd_search(args) -> None:
         prefix = np.concatenate([prefix, gt_inputs_all[:skip]]).astype(np.uint32)
     from .sm64.state import GameplayHasher
 
+    if args.pilot:
+        import dataclasses
+
+        from pym64.sm64 import SM64
+
+        from .search import pilot_intents
+        from .sm64.stick import stick_table
+
+        raws = np.load(args.pilot)[skip:]
+        emu.load_state(start)                   # the stick table is read from game RAM
+        params = dataclasses.replace(params, pilot=pilot_intents(emu, SM64(emu), stick_table(emu.rdram), start, raws))
+        print(f"pilot: {len(raws)} polls from {args.pilot}, horizon {params.pilot_horizon}", flush=True)
     emu.load_state(start)
     start_hash = GameplayHasher(emu.rdram)()
 
@@ -103,8 +121,12 @@ def cmd_search(args) -> None:
 
         from . import repair as R
 
-        rp = R.RepairParams(threshold=args.repair_threshold, back=args.repair_back,
-                            beyond=args.repair_beyond, cma=not args.no_cma)
+        # absolute threshold for the RAM scorer (0.5) or when given explicitly;
+        # the pixel scorer triggers relative to its own in-sync floor
+        relative = args.repair_factor if (args.repair_threshold is None and args.scorer == "pixel") else None
+        rp = R.RepairParams(threshold=0.5 if args.repair_threshold is None else args.repair_threshold,
+                            relative=relative, back=args.repair_back,
+                            beyond=args.repair_beyond, cma=not args.no_cma, max_repairs=args.max_repairs)
 
         def search(make_runner):
             inputs, logs, reps, evals = R.search(make_runner, emu, start, n, params, rp, progress)
@@ -179,13 +201,40 @@ def main(argv=None) -> None:
                         "PLAN.md 10.2 rung 5 sets this to differ from render-gt's --video-plugin)")
     p.add_argument("--repair", action="store_true",
                    help="desync detection + windowed repair (tasx/repair.py, PLAN.md 5.7)")
-    p.add_argument("--repair-threshold", type=float, default=0.5,
-                   help="mean best distance over 3 polls that triggers a repair (ram scorer scale)")
+    p.add_argument("--repair-threshold", type=float, default=None,
+                   help="absolute mean best distance over 3 polls that triggers a repair (default: 0.5 "
+                        "with the ram scorer; the pixel scorer uses --repair-factor instead)")
+    p.add_argument("--repair-factor", type=float, default=3.0,
+                   help="pixel scorer: repair when the recent distance exceeds this multiple of the "
+                        "in-sync floor (a low quantile of the best distances so far)")
     p.add_argument("--repair-back", type=int, default=20)
     p.add_argument("--repair-beyond", type=int, default=10)
     p.add_argument("--no-cma", action="store_true", help="repair level 1 only")
+    p.add_argument("--max-repairs", type=int, default=12, help="stop repairing after this many")
     p.add_argument("--no-c-buttons", action="store_true",
                    help="don't try C-button (camera) presses as candidates")
+    p.add_argument("--pair-toggles", action="store_true",
+                   help="also try changing two of A/B/Z on the same poll")
+    p.add_argument("--greedy-slots", type=int, default=0,
+                   help="extra beam nodes for the best children by path cost without lookahead")
+    p.add_argument("--button-slots", type=int, default=0,
+                   help="extra beam nodes for the best child of each button set the beam lacks")
+    p.add_argument("--prior-weight", type=float, help="weight of the input prior (default 0.05, ram scale)")
+    p.add_argument("--repeat-prior", type=float, default=0.0,
+                   help="prior cost of changing the raw stick from the previous poll")
+    p.add_argument("--mag-refine", action="store_true", help="bisect the stick magnitude (4, 2, 1)")
+    p.add_argument("--twin-cap", type=int, default=0,
+                   help="at most this many children with the same observation and scores (0 = off)")
+    p.add_argument("--clip", type=float, help="pixel scorer: cap on one poll's distance")
+    p.add_argument("--press-mags", type=float, nargs="*", default=[],
+                   help="also try a newly pressed button with the stick at these partial magnitudes (0-32)")
+    p.add_argument("--pilot", help="inputs.npy of a previous pass: re-score the best children by rollouts of it")
+    p.add_argument("--pilot-horizon", type=int, default=15)
+    p.add_argument("--pilot-weight", type=float, default=0.25)
+    p.add_argument("--pilot-top", type=int, default=24)
+    p.add_argument("--pos-grid", type=float, default=0.0,
+                   help="beam diversity by Mario position on a grid of this many units (0 = off)")
+    p.add_argument("--bucket-cap", type=int, default=2, help="max beam nodes per diversity bucket")
     p.add_argument("--start-poll", type=int, default=0,
                    help="start from the ground-truth state after this many polls")
     p.add_argument("--out", help="result directory (default: RUN/result_<scorer>)")

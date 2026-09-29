@@ -11,6 +11,9 @@ from pym64.sm64 import SM64
 from .sm64.state import GameplayHasher, ram_obs
 
 
+FOLLOW_POS_ERR = 20.0   # units; see Report.lost_at
+
+
 @dataclass
 class Report:
     polls: int
@@ -27,6 +30,13 @@ class Report:
     equiv_equal: float = float("nan")
     first_equiv_divergence: int = -1
     final_equiv_equal: bool = False
+    # first poll where Mario's action differs or his position is off by more
+    # than FOLLOW_POS_ERR units (-1 = never): how far the search follows the
+    # run, looser than exact equality
+    lost_at: int = -1
+    # fraction of polls in the same action within FOLLOW_POS_ERR units: unlike
+    # lost_at, a one-poll slip the run recovers from costs only those polls
+    tracking: float = float("nan")
 
     @staticmethod
     def _poll_or_never(p: int) -> str:
@@ -41,6 +51,9 @@ class Report:
             f"first divergence: {self._poll_or_never(self.first_equiv_divergence)})",
             f"bit-identical rate      {self.hash_equal:.1%}  (gameplay-RAM hash incl. timing artefacts)",
             f"Mario/camera RAM equal  {self.ram_equal:.1%}  (first mismatch: {mis})",
+            f"follows the run through {'the end' if self.lost_at < 0 else f'poll {self.lost_at - 1}'}  "
+            f"(same action, position within {FOLLOW_POS_ERR:g} units)",
+            f"tracking rate           {self.tracking:.1%}  (polls in the same action within {FOLLOW_POS_ERR:g} units)",
             f"first divergence        {div}",
             f"position error          max {self.max_pos_err:.2f}, mean {self.mean_pos_err:.3f} units",
             f"raw inputs identical    {self.raw_input_equal:.1%}  (not a goal)",
@@ -56,7 +69,8 @@ def evaluate(emu, start: SaveState, gt: dict, inputs: list[int]) -> Report:
     gt_equiv = equivalence_hashes(emu, start, gt["inputs"][:n])
     equiv = GameplayHasher(emu.rdram, timing=False)
     emu.load_state(start)
-    heq_l, eeq_l, req_l, perr = [], [], [], []
+    heq_l, eeq_l, req_l, perr, track = [], [], [], [], []
+    lost = -1
     for i in range(n):
         emu.set_input(int(inputs[i]))
         emu.advance_poll()
@@ -65,6 +79,10 @@ def evaluate(emu, start: SaveState, gt: dict, inputs: list[int]) -> Report:
         o = ram_obs(g)
         req_l.append(bool(np.array_equal(o, gt["ram"][i])))
         perr.append(float(np.linalg.norm(o[:3] - gt["ram"][i][:3])))
+        ok = o[6] == gt["ram"][i][6] and perr[-1] <= FOLLOW_POS_ERR
+        track.append(ok)
+        if lost < 0 and not ok:
+            lost = i
     heq = np.array(heq_l)
     div = int(np.argmin(heq)) if not heq.all() else -1
     req = np.array(req_l)
@@ -73,7 +91,8 @@ def evaluate(emu, start: SaveState, gt: dict, inputs: list[int]) -> Report:
     eeq = np.array(eeq_l)
     ediv = int(np.argmin(eeq)) if not eeq.all() else -1
     return Report(n, float(heq.mean()), float(np.mean(req)), div, mis, max(perr), float(np.mean(perr)),
-                  float(raw), bool(heq[-1]), float(eeq.mean()), ediv, bool(eeq[-1]))
+                  float(raw), bool(heq[-1]), float(eeq.mean()), ediv, bool(eeq[-1]), lost,
+                  float(np.mean(track)))
 
 
 def equivalence_hashes(emu, start: SaveState, inputs) -> list[int]:

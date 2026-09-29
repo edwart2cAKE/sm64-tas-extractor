@@ -38,6 +38,7 @@ from .sm64.stick import FULL_MAG, StickTable, stick_table, yaw_dist
 
 C_BUTTONS = (Button.C_LEFT, Button.C_RIGHT, Button.C_UP, Button.C_DOWN)
 TOGGLES = (Button.A, Button.B, Button.Z, Button.R)
+PAIR_TOGGLES = (Button.A | Button.B, Button.A | Button.Z, Button.B | Button.Z)
 BUCKET_BUTTONS = Button.A | Button.B | Button.Z | Button.R
 RING = [i * 0x1000 for i in range(16)]
 # yaws near Mario's facing: running turns at most 0x800 per frame, so outside this
@@ -56,6 +57,51 @@ class Params:
     button_sticks: int = 2          # how many of the best sticks get button variants
     joint_button_sets: int = 2      # new button sets that get their own full stick search
     press_c: bool = True
+    # two of A / B / Z changed on the same poll (e.g. Z -> Z|B|A, a dive out of a
+    # long jump): one toggle at a time can't reach it (README "Rung 7 extraction")
+    pair_toggles: bool = False
+    # extra beam nodes, beyond `beam`, for the best children by path cost alone
+    # (no lookahead): the lookahead's continuations can't foresee a multi-poll
+    # manoeuvre (crouch, then long jump), so it can bury the frame-accurate child
+    greedy_slots: int = 0
+    # extra beam nodes for the best child of each button set (A/B/Z/R) the beam
+    # lacks: when the frame doesn't depend on the input yet (e.g. the poll a jump
+    # is pressed), only a later button shows whether the press was right
+    button_slots: int = 0
+    # prior cost of changing the raw stick from the previous poll (TAS inputs hold
+    # one raw stick for many polls while the camera turns; the world-yaw term
+    # alone doesn't reward that). Scaled by prior_weight like the rest of the prior.
+    repeat_prior: float = 0.0
+    # after the fixed partial magnitudes, bisect the magnitude of the best one
+    # (4, 2, 1): e.g. B|A with a stick of magnitude ~18 sets a speed that 16 or 24
+    # miss by ~9 units a few polls later
+    mag_refine: bool = False
+    # at most this many children per (observation, d0, lookahead): held-button
+    # variants with the same frame and the same scores (Z|B|R, Z|R, B|R, ...) would
+    # otherwise take one beam node each. 0 = off.
+    twin_cap: int = 0
+    # pixel scorer: cap one poll's distance (a target frame the emulator can't
+    # reproduce, e.g. an encoder artefact, would otherwise swamp the lookahead)
+    clip: Optional[float] = None
+    # a newly pressed button is also tried with the base stick at these partial
+    # magnitudes: the magnitude can decide the action itself (poll 103 of the
+    # rung-7 window: B|A at magnitude ~18 is a jump kick, at full magnitude it isn't)
+    press_mags: tuple = ()
+    # pilot rollouts (a second pass): the `pilot_top` best children by key are
+    # re-scored by playing a previous pass's intents (world yaw, magnitude,
+    # buttons per poll, see pilot_intents) for `pilot_horizon` polls, and selected
+    # by path cost + pilot_weight x the rollout's total distance. The lookahead
+    # sees 3 polls; a landing a poll late 15 polls on only shows in a rollout.
+    pilot: tuple = ()
+    pilot_horizon: int = 0
+    pilot_weight: float = 0.25
+    pilot_top: int = 24
+    # position diversity: with pos_grid > 0 the beam's diversity bucket is Mario's
+    # action, position on a grid of this many units and facing in 1024ths, capped
+    # at bucket_cap nodes each. A few units of air steering barely change the frame
+    # but decide a landing 40 polls later; without this the beam's nodes sit within
+    # a unit of each other and none has the right position when it matters.
+    pos_grid: float = 0.0
     decay: float = 0.9              # path cost decay per poll
     look_weight: float = 0.25       # lookahead only breaks near-ties with the current frame
     bucket_cap: int = 2             # max beam nodes per identical Mario/camera observation
@@ -86,7 +132,7 @@ class Context:
         # relevance probe is not fooled by them
         self.hash = GameplayHasher(emu.rdram, timing=False)
         self.table = stick_table(emu.rdram)
-        self.scorer = Scorer(kind, targets)
+        self.scorer = Scorer(kind, targets, clip=params.clip)
         self.p = params
         self.arena: Optional["StateArena"] = None
 
@@ -137,6 +183,8 @@ class Eval:
     world_yaw: Optional[int]  # intended world yaw (None when the stick is neutral)
     mag: float
     bucket: int = 0           # coarse state (Mario/camera observation), for diversity caps
+    obs: int = 0              # the observation alone (without the held buttons)
+    cell: int = 0             # position cell (Params.pos_grid), for position diversity
     ops: int = 0              # emulator operations spent (state loads + polls), for profiling
 
 
@@ -161,11 +209,16 @@ def _evaluate(ctx: Context, state: SaveState, inp: Input, hist: Optional[Hist] =
     h = ctx.hash()
     # held A/B/Z/R change the future without changing Mario yet (jump height, edges,
     # camera mode), so they are part of the diversity bucket
-    bucket = hash((np.round(ram_obs(g), 1).tobytes(), int(inp.buttons & BUCKET_BUTTONS)))
+    ro = ram_obs(g)
+    ob = np.round(ro, 1).tobytes()
+    bucket = hash((ob, int(inp.buttons & BUCKET_BUTTONS)))
+    cell = 0
+    if p.pos_grid > 0:
+        cell = hash((int(ro[6]), *(int(np.floor(v / p.pos_grid)) for v in ro[:3]), int(ro[5]) // 1024))
     vi, poll = emu.vi_count, emu.poll_count
     d0 = ctx.scorer.distance(emu, g)
     if d0 is not None and d0 > below[0]:
-        return Eval(inp.value, h, d0, math.inf, vi, poll, world, mag, bucket, 2)
+        return Eval(inp.value, h, d0, math.inf, vi, poll, world, mag, bucket, 2, hash(ob), cell)
     # optimistic lookahead: a candidate is as good as the best of a few plausible
     # continuations (hold the stick in world space, hold the raw stick, let go of it)
     look, differed, _ = _lookahead(ctx, inp, world, mag, d0, "world")
@@ -192,7 +245,7 @@ def _evaluate(ctx: Context, state: SaveState, inp: Input, hist: Optional[Hist] =
         v, _, polls = _lookahead(ctx, inp, world, mag, d0, pol, bound=look)
         look = min(look, v)
         ops += 2 + polls
-    return Eval(inp.value, h, d0, look, vi, poll, world, mag, bucket, ops)
+    return Eval(inp.value, h, d0, look, vi, poll, world, mag, bucket, ops, hash(ob), cell)
 
 
 def _max_weight(ctx: Context, d0) -> float:
@@ -335,7 +388,14 @@ def expand_gen(T, p: Params, cam: Optional[int], face: int, prev_value: int,
         out += fine
         best = min([best, *fine], key=rank)
         center = best.world_yaw if best.world_yaw is not None else center
-        out += yield from ev(*(at(center, m) for m in PARTIAL_MAGS))
+        mags = yield from ev(*(at(center, m) for m in PARTIAL_MAGS))
+        out += mags
+        if p.mag_refine:
+            bm = min([best, *mags], key=rank)
+            for dm in (4.0, 2.0, 1.0):
+                pair = yield from ev(*(at(center, m) for m in (bm.mag - dm, bm.mag + dm) if 0 < m <= FULL_MAG))
+                out += pair
+                bm = min([bm, *pair], key=rank)
         return out
 
     orders: list[list] = [[], []]
@@ -350,9 +410,18 @@ def expand_gen(T, p: Params, cam: Optional[int], face: int, prev_value: int,
     variants = []
     for base in bases:
         bsets = [base.buttons ^ b for b in TOGGLES]
+        if p.pair_toggles:
+            bsets += [base.buttons ^ b for b in PAIR_TOGGLES]
         if p.press_c and cam is not None:
             bsets += [base.buttons | b for b in C_BUTTONS if not base.buttons & b]
         variants += [Input(v, base.x, base.y) for v in bsets]
+        if p.press_mags and cam is not None and (base.x, base.y) != (0, 0):
+            rel, _ = T.describe(base.x, base.y)
+            for v in bsets:
+                if v & ~base.buttons & BUCKET_BUTTONS:          # presses something new
+                    for m in p.press_mags:
+                        x, y = T.raw_for_world((rel + cam) & 0xFFFF, cam, m)
+                        variants.append(Input(v, x, y))
     button_evals = yield from _ev(done, orders[1], *variants)
     # 3. a button change often comes with a stick change on the same frame:
     #    redo the stick search for the most promising new button sets
@@ -469,6 +538,44 @@ def eval_batch(emu, handle, values: list[int], hist: Optional[Hist] = None,
     return [_evaluate(ctx, state, Input.from_value(v), hist, below) for v in values]
 
 
+def pilot_intents(emu, g, table, start: SaveState, raws) -> tuple:
+    """(world yaw or None, magnitude, buttons) per poll of ``raws`` played from
+    ``start``: the form a pilot is replayed in (the camera may differ)."""
+    emu.load_state(start)
+    out = []
+    for v in raws:
+        inp = Input.from_value(int(v))
+        cam = g.camera_yaw
+        rel, mag = table.describe(inp.x, inp.y)
+        world = None if (mag <= 0 or cam is None) else (rel + cam) & 0xFFFF
+        out.append((world, float(mag), int(inp.buttons)))
+        emu.set_input(inp)
+        emu.advance_poll()
+    return tuple(out)
+
+
+def pilot_rollout(emu, handle, inp_value: int, poll: int) -> float:
+    """Step ``inp_value`` from the stored state (poll index ``poll`` of the run),
+    then play the pilot's intents for the next Params.pilot_horizon polls.
+    Returns the total distance (polls without a target count 0)."""
+    ctx = _ctx()
+    p, g, T = ctx.p, ctx.g, ctx.table
+    emu.load_state(_arena().state(handle))
+    emu.set_input(inp_value)
+    emu.advance_poll()
+    tot = 0.0
+    for j in range(poll + 1, poll + 1 + p.pilot_horizon):
+        world, mag, buttons = p.pilot[min(j, len(p.pilot) - 1)]
+        cam = g.camera_yaw
+        inp = Input(buttons) if (world is None or cam is None) else Input(buttons, *T.raw_for_world(world, cam, mag))
+        emu.set_input(inp)
+        emu.advance_poll()
+        d = ctx.scorer.distance(emu, g)
+        if d is not None:
+            tot += d
+    return tot
+
+
 def materialize_slot(emu, handle, inp_value: int, out_slot: int):
     """Step the stored state by one poll into ``out_slot``. Returns the child's
     handle, camera yaw and facing yaw."""
@@ -548,7 +655,7 @@ class LocalRunner:
         self.emu = emu
         setup(emu, kind, targets, params, start)
         ctx = _ctx()
-        self.arena = ctx.arena = StateArena(2 * params.beam + 1, start.nbytes)
+        self.arena = ctx.arena = StateArena(2 * beam_width(params) + 1, start.nbytes)
         self.table = ctx.table
 
     def put(self, slot: int, state: SaveState):
@@ -560,6 +667,9 @@ class LocalRunner:
 
     def materialize(self, handle, inp_value, out_slot):
         return _Done(materialize_slot(self.emu, handle, inp_value, out_slot))
+
+    def rollout(self, handle, inp_value, poll):
+        return _Done(pilot_rollout(self.emu, handle, inp_value, poll))
 
     def close(self) -> None:
         pass
@@ -579,7 +689,7 @@ class PoolRunner(LocalRunner):
     def __init__(self, pool, kind: str, targets: dict, params: Params, start: SaveState):
         self.pool = pool
         self.workers = len(pool)
-        self.arena = StateArena(2 * params.beam + 1, start.nbytes, shared=True)
+        self.arena = StateArena(2 * beam_width(params) + 1, start.nbytes, shared=True)
         self.arena.md5 = start.rom_md5
         pool.broadcast(setup, kind, targets, params, start)
         pool.broadcast(attach_arena, self.arena.spec(), start.rom_md5)
@@ -599,12 +709,72 @@ class PoolRunner(LocalRunner):
     def materialize(self, handle, inp_value, out_slot):
         return self.pool.submit(materialize_slot, handle, inp_value, out_slot)
 
+    def rollout(self, handle, inp_value, poll):
+        return self.pool.submit(pilot_rollout, handle, inp_value, poll)
+
     def close(self) -> None:
         self.arena.close()
 
 
 def _table_data(emu) -> np.ndarray:
     return _ctx().table.tab
+
+
+def select(children: list, params: Params, main: Optional[list] = None) -> list:
+    """The children (key, node, eval) that survive into the next beam, best key
+    first: ``beam`` by key under the per-bucket cap, then the reserved slots
+    (Params.greedy_slots, Params.button_slots). ``main`` (optional, same form,
+    re-keyed children such as pilot rollouts) fills the ``beam`` part instead;
+    the reserved slots still come from all ``children``."""
+    ranked = sorted(children, key=lambda t: (t[0], _complexity(t[2].inp)))
+    full = ranked
+    if main is not None:
+        ranked = sorted(main, key=lambda t: (t[0], _complexity(t[2].inp)))
+    if params.twin_cap:
+        # same frame, same scores: prefer the one holding the parent's buttons
+        def held_same(t):
+            par = t[1].parent
+            same = par is not None and Input.from_value(par.inp).buttons == Input.from_value(t[2].inp).buttons
+            return 0 if same else 1
+        twins: dict = {}
+        for t in sorted(ranked, key=lambda t: (t[0], held_same(t), _complexity(t[2].inp))):
+            twins.setdefault((t[2].obs, round(t[2].d0 or 0.0, 6), round(t[2].look, 6)), []).append(t)
+        ok = {id(t) for g in twins.values() for t in g[:params.twin_cap]}
+        ranked = [t for t in ranked if id(t) in ok]
+    keep: list = []
+    per_bucket: dict[int, int] = {}
+    for t in ranked:
+        if params.beam_tau is not None and len(keep) >= params.beam_min \
+                and t[0] > ranked[0][0] + params.beam_tau:
+            break                       # adaptive width (PLAN.md 5.5)
+        b = t[2].cell if params.pos_grid > 0 else t[2].bucket
+        if per_bucket.get(b, 0) >= params.bucket_cap:
+            continue
+        per_bucket[b] = per_bucket.get(b, 0) + 1
+        keep.append(t)
+        if len(keep) == params.beam:
+            break
+    if params.greedy_slots:
+        kept = {t[1].hash for t in keep}
+        by_cost = sorted(full, key=lambda t: (t[1].cost, _complexity(t[2].inp)))
+        keep += [t for t in by_cost if t[1].hash not in kept][:params.greedy_slots]
+    if params.button_slots:
+        have = {Input.from_value(t[2].inp).buttons & BUCKET_BUTTONS for t in keep}
+        extra = []
+        for t in full:                      # best key first
+            bset = Input.from_value(t[2].inp).buttons & BUCKET_BUTTONS
+            if bset not in have:
+                have.add(bset)
+                extra.append(t)
+                if len(extra) == params.button_slots:
+                    break
+        keep += extra
+    return keep
+
+
+def beam_width(p: Params) -> int:
+    """Most nodes a beam can hold (``beam`` plus the reserved slots)."""
+    return p.beam + p.greedy_slots + p.button_slots
 
 
 def run(runner, start: SaveState, start_hash: int, n_polls: int, params: Params,
@@ -627,7 +797,8 @@ def run(runner, start: SaveState, start_hash: int, n_polls: int, params: Params,
             n_evals += len(evals)
             n_ops += sum(e.ops for e in evals)
             for e in evals:
-                cost = parent.cost * params.decay + (e.d0 or 0.0) + params.prior_weight * _prior(parent, e)
+                cost = (parent.cost * params.decay + (e.d0 or 0.0)
+                        + params.prior_weight * _prior(parent, e, params.repeat_prior))
                 key = cost + params.look_weight * e.look
                 cur = children.get(e.hash)
                 # identical futures: keep the better path (ties -> simpler input)
@@ -635,20 +806,18 @@ def run(runner, start: SaveState, start_hash: int, n_polls: int, params: Params,
                     node = Node(parent, e.inp, None, e.hash, e.vi, e.poll, cost,
                                 e.world_yaw, e.mag, depth)
                     children[e.hash] = (key, node, e)
-        ranked = sorted(children.values(), key=lambda t: (t[0], _complexity(t[2].inp)))
-        keep: list[tuple[float, Node, Eval]] = []
-        per_bucket: dict[int, int] = {}
-        for t in ranked:
-            if params.beam_tau is not None and len(keep) >= params.beam_min \
-                    and t[0] > ranked[0][0] + params.beam_tau:
-                break                       # adaptive width (PLAN.md 5.5)
-            b = t[2].bucket
-            if per_bucket.get(b, 0) >= params.bucket_cap:
-                continue
-            per_bucket[b] = per_bucket.get(b, 0) + 1
-            keep.append(t)
-            if len(keep) == params.beam:
-                break
+        if params.pilot and params.pilot_horizon:
+            ranked = sorted(children.values(), key=lambda t: (t[0], _complexity(t[2].inp)))
+            top = ranked[:params.pilot_top]
+            rolls = []
+            for t in top:
+                par = t[1].parent
+                assert par is not None and par.state is not None
+                rolls.append(runner.rollout(par.state, t[2].inp, depth - 1))
+            keep = select(ranked, params, [(t[1].cost + params.pilot_weight * f.result(), t[1], t[2])
+                                           for t, f in zip(top, rolls)])
+        else:
+            keep = select(list(children.values()), params)
         futs = []
         for t in keep:
             par = t[1].parent
@@ -721,7 +890,7 @@ def _tiers(p: Params, cache: NodeCache) -> tuple:
     return tuple(math.inf if m is None else cache.best_d0 + m for m in (p.look_margin, p.extras_margin))
 
 
-def _prior(parent: Node, e: Eval) -> float:
+def _prior(parent: Node, e: Eval, repeat: float = 0.0) -> float:
     """Input-model prior (0 = most plausible): TAS-style inputs keep the previous
     intent, press few buttons, and use full-magnitude sticks. Releasing a button is
     free: a held button with no visible effect is more likely let go (ties then go
@@ -738,6 +907,8 @@ def _prior(parent: Node, e: Eval) -> float:
             p += 0.5
     elif parent.world_yaw is not None:
         p += 0.5
+    if repeat and (cur.x, cur.y) != (prev.x, prev.y):
+        p += repeat
     return p
 
 

@@ -48,6 +48,17 @@ _C_BUTTONS = Button.C_LEFT | Button.C_RIGHT | Button.C_UP | Button.C_DOWN
 class RepairParams:
     threshold: float = 0.5      # mean best distance over `window` polls that counts as a desync
     window: int = 3
+    # Relative trigger (the pixel scorer): a desync is the recent mean above
+    # max(abs_min, relative x baseline), the baseline being a low quantile of the
+    # best distances of the in-sync history. None = the absolute `threshold`
+    # (the RAM scorer, whose in-sync distance is exactly 0). A pixel distance
+    # instead sits on a per-video floor: ~0 for the same plugin, ~1.3 for
+    # another plugin, ~5 on a real encode (README rungs 5 and 7).
+    relative: Optional[float] = None
+    abs_min: float = 1.0        # pixel units: nothing below this is a desync
+    baseline_q: float = 0.35    # a low quantile, so a slow derailment can't drag the baseline up
+    baseline_polls: int = 300   # in-sync history the baseline looks at (most recent)
+    min_history: int = 10       # polls of history before the relative trigger arms
     back: int = 20              # polls to backtrack from the desync point
     beyond: int = 10            # polls past the desync point that the repair also re-does
     beam_mult: int = 3          # level 1: wider beam ...
@@ -136,6 +147,19 @@ def _level(mag: float) -> float:
 
 def total(ds) -> float:
     return float(sum(d for d in ds if d is not None))
+
+
+def desync_threshold(history: list, rp: RepairParams) -> float:
+    """The recent-mean distance above which the search counts as desynced.
+    ``history``: best distance per in-sync poll, oldest first (polls inside a
+    repaired window and the recent window being judged are not in it)."""
+    if rp.relative is None:
+        return rp.threshold
+    h = [float(d) for d in history if d is not None and np.isfinite(d)]
+    if len(h) < rp.min_history:
+        return float("inf")                     # not armed yet
+    base = float(np.quantile(h[-rp.baseline_polls:], rp.baseline_q))
+    return max(rp.abs_min, rp.relative * base)
 
 
 # ---------------------------------------------------------------------------
@@ -279,6 +303,7 @@ def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S
     committed: list[int] = []
     logs: list[S.StepLog] = []
     repairs: list[RepairLog] = []
+    hist: dict[int, float] = {}                 # poll -> best distance, committed and in sync
     evals = 0
     last_repair_end, floor = -10 ** 9, 0
 
@@ -293,14 +318,18 @@ def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S
         pos = len(committed)
         seg_state, seg_hash = state_after(pos)
         stopped: list[int] = []
+        triggers: list[float] = []
 
-        def stop(res, pos=pos, stopped=stopped, last_end=last_repair_end):
+        def stop(res, pos=pos, stopped=stopped, last_end=last_repair_end, triggers=triggers):
             d = len(res.log)
             if len(repairs) >= rp.max_repairs or d < rp.window or pos + d - last_end < rp.cooldown:
                 return False
             recent = [s.best_d0 for s in res.log[-rp.window:]]
-            if np.nanmean(recent) > rp.threshold:
+            history = [hist[p] for p in sorted(hist) if p < pos] + [s.best_d0 for s in res.log[:-rp.window]]
+            trig = desync_threshold(history, rp)
+            if np.nanmean(recent) > trig:
                 stopped.append(pos + d)
+                triggers.append(trig)
                 return True
             return False
 
@@ -311,6 +340,8 @@ def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S
         with make_runner(params, seg_state) as runner:
             res = S.run(runner, seg_state, seg_hash, n_polls - pos, params, prog, stop)
         logs += [dataclasses.replace(s, depth=pos + s.depth) for s in res.log]
+        for s in res.log:
+            hist[pos + s.depth - 1] = s.best_d0
         evals += res.evals
         committed += res.best.inputs()
         if not stopped:
@@ -355,12 +386,16 @@ def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S
             if l1_full_cost < best_cost:
                 chosen, best_cost, window = "level1", l1_full_cost, new
             l2_cost = float("nan")
-            if rp.cma and best_cost > rp.threshold:
+            escalate = (best_cost > rp.threshold if rp.relative is None
+                        else best_cost / max(1, (e - b) + rp.extra) > triggers[0])
+            if rp.cma and escalate:
                 l2_cost, raws, n_ev = optimise_window(runner, handle, intents_new, rp.extra, rp, rng)
                 evals += n_ev
                 if l2_cost < best_cost - 1e-9:
                     chosen, best_cost, window = "level2", l2_cost, raws
         committed = committed[:b] + list(window)
+        for p in [p for p in hist if p >= b]:
+            del hist[p]
         repairs.append(RepairLog(D, b, b + len(window), old_full_cost, l1_full_cost, l2_cost, chosen))
         last_repair_end, floor = len(committed), b
         if progress:
