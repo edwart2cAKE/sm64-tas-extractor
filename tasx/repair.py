@@ -291,7 +291,8 @@ def optimise_window(runner, handle, seed_intents: list, extra: int, rp: RepairPa
 
 
 def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S.Params,
-           rp: Optional[RepairParams] = None, progress=None):
+           rp: Optional[RepairParams] = None, progress=None, external_stop: Optional[Callable] = None,
+           info: Optional[dict] = None, checkpoint: Optional[Callable] = None):
     """Beam search with desync detection and windowed repair.
 
     ``make_runner(params, state)`` returns a fresh runner (context manager) whose
@@ -320,8 +321,15 @@ def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S
         stopped: list[int] = []
         triggers: list[float] = []
 
-        def stop(res, pos=pos, stopped=stopped, last_end=last_repair_end, triggers=triggers):
+        def stop(res, pos=pos, stopped=stopped, last_end=last_repair_end, triggers=triggers, seg_state=seg_state,
+                 committed=committed):
             d = len(res.log)
+            if checkpoint is not None and d % 20 == 0:
+                checkpoint(committed + list(res.best.inputs()))
+            if external_stop is not None and external_stop(res, pos, seg_state):
+                if info is not None:
+                    info["external"] = True
+                return True
             if len(repairs) >= rp.max_repairs or d < rp.window or pos + d - last_end < rp.cooldown:
                 return False
             recent = [s.best_d0 for s in res.log[-rp.window:]]
@@ -344,6 +352,8 @@ def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S
             hist[pos + s.depth - 1] = s.best_d0
         evals += res.evals
         committed += res.best.inputs()
+        if info is not None and info.get("external"):
+            break
         if not stopped:
             break
 

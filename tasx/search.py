@@ -48,6 +48,10 @@ FACE_OFFSETS = [0, 256, -256, 768, -768, 1280, -1280, 1792, -1792]
 BISECT = [2048, 1024, 512, 256, 128, 64, 32, 16]
 PARTIAL_MAGS = (8.0, 16.0, 24.0)
 FINE_RADIUS = 24
+# 8 directions at full raw magnitude (a keyboard's arrow keys): any raw value past
+# the dead zone and the clamp gives the same intended magnitude, so only the
+# direction matters
+DIGITAL_STICK = ((0, 127), (0, -128), (127, 0), (-128, 0), (127, 127), (127, -128), (-128, 127), (-128, -128))
 
 
 @dataclass
@@ -102,6 +106,16 @@ class Params:
     # but decide a landing 40 polls later; without this the beam's nodes sit within
     # a unit of each other and none has the right position when it matters.
     pos_grid: float = 0.0
+    # digital stick (keyboard play, e.g. RTA runs with arrow keys): the stick only
+    # takes these raw (x, y) values (plus neutral) instead of the analog search.
+    # See DIGITAL_STICK.
+    stick_set: tuple = ()
+    # pixel scorer timing slack (Scorer.slack / slack_cost)
+    slack: int = 0
+    slack_cost: float = 0.0
+    # pixel scorer: weight of the cap-position distance (Scorer.cap_weight), 0 = off
+    cap_weight: float = 0.0
+    cap_clip: float = 40.0
     decay: float = 0.9              # path cost decay per poll
     look_weight: float = 0.25       # lookahead only breaks near-ties with the current frame
     bucket_cap: int = 2             # max beam nodes per identical Mario/camera observation
@@ -132,7 +146,8 @@ class Context:
         # relevance probe is not fooled by them
         self.hash = GameplayHasher(emu.rdram, timing=False)
         self.table = stick_table(emu.rdram)
-        self.scorer = Scorer(kind, targets, clip=params.clip)
+        self.scorer = Scorer(kind, targets, clip=params.clip, slack=params.slack, slack_cost=params.slack_cost,
+                             cap_weight=params.cap_weight, cap_clip=params.cap_clip)
         self.p = params
         self.arena: Optional["StateArena"] = None
 
@@ -364,6 +379,8 @@ def expand_gen(T, p: Params, cam: Optional[int], face: int, prev_value: int,
         def ev(*inps):
             return (yield from _ev(done, order, *inps))
 
+        if p.stick_set:
+            return (yield from ev(Input(buttons), *(Input(buttons, x, y) for x, y in p.stick_set)))
         if cam is None:
             return (yield from ev(Input(buttons)))
         neutral, *probe = yield from ev(Input(buttons), at(0), at(0x8000))
@@ -415,7 +432,7 @@ def expand_gen(T, p: Params, cam: Optional[int], face: int, prev_value: int,
         if p.press_c and cam is not None:
             bsets += [base.buttons | b for b in C_BUTTONS if not base.buttons & b]
         variants += [Input(v, base.x, base.y) for v in bsets]
-        if p.press_mags and cam is not None and (base.x, base.y) != (0, 0):
+        if p.press_mags and not p.stick_set and cam is not None and (base.x, base.y) != (0, 0):
             rel, _ = T.describe(base.x, base.y)
             for v in bsets:
                 if v & ~base.buttons & BUCKET_BUTTONS:          # presses something new
@@ -623,6 +640,7 @@ class StepLog:
     best_d0: float
     seconds: float
     ops: int = 0              # emulator operations (state loads + polls)
+    vi: int = 0               # VI count after the best node's poll (a load spans many VIs in one poll)
 
 
 @dataclass
@@ -838,9 +856,10 @@ def run(runner, start: SaveState, start_hash: int, n_polls: int, params: Params,
         best = keep[0]
         res.log.append(StepLog(depth, len(beam), n_evals, best[1].cost,
                                best[2].d0 if best[2].d0 is not None else float("nan"),
-                               time.time() - t0, n_ops))
+                               time.time() - t0, n_ops, best[1].vi))
         if progress:
             progress(res.log[-1])
+        res.best = min(beam, key=lambda n: n.cost)       # so `stop` (and checkpoints) can read the path so far
         if stop is not None and stop(res):
             break
     res.best = min(beam, key=lambda n: n.cost)
