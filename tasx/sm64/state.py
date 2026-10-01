@@ -10,23 +10,33 @@ from __future__ import annotations
 
 import numpy as np
 
-from pym64.sm64 import MS, US, SM64
+from pym64.sm64 import ADDRS, MS, US, SM64
 
-_CTRL0 = US["gControllers"]            # struct Controller gControllers[0] (0x1C bytes)
-_CTRL2 = _CTRL0 + 2 * 0x1C             # gPlayer3Controller, a copy of player 1
-_MARIO = US["gMarioStates"]
+def _exclude_words(ver: str) -> list[int]:
+    a = ADDRS[ver]
+    ctrl0 = a["gControllers"]           # struct Controller gControllers[0] (0x1C bytes)
+    ctrl2 = ctrl0 + 2 * 0x1C            # gPlayer3Controller, a copy of player 1
+    mario = a["gMarioStates"]
+    # the two OSContPad buffers sit at fixed offsets from the bss base (US 0x8033AFF8, 0x80367054)
+    d = a["gMarioStates"] - US["gMarioStates"]
+    # whole words to drop: rawStickX/Y, stickX, stickY, stickMag of both controllers,
+    # and the two OSContPad buffers (button + stick packed in one word)
+    return sorted({
+        *(c + off for c in (ctrl0, ctrl2) for off in (0x00, 0x04, 0x08, 0x0C)),
+        0x8033AFF8 + d, 0x80367054 + d,
+        mario + 0x00,                   # u16 playerIndex, u16 input flags (rebuilt every frame)
+        mario + MS["intendedMag"],      # f32, rebuilt every frame
+    })
 
-# whole words to drop: rawStickX/Y, stickX, stickY, stickMag of both controllers,
-# and the two OSContPad buffers (button + stick packed in one word)
-EXCLUDE_WORDS = sorted({
-    *(c + off for c in (_CTRL0, _CTRL2) for off in (0x00, 0x04, 0x08, 0x0C)),
-    0x8033AFF8, 0x80367054,
-    _MARIO + 0x00,                     # u16 playerIndex, u16 input flags (rebuilt every frame)
-    _MARIO + MS["intendedMag"],        # f32, rebuilt every frame
-})
-# (word address, keep-mask) for words that share a per-frame field with persistent data.
-# The mask is in N64 (big-endian) value order.
-MASKED_WORDS = [(_MARIO + MS["intendedYaw"], 0x0000FFFF)]   # s16 intendedYaw | s16 invincTimer
+
+def _masked_words(ver: str) -> list[tuple[int, int]]:
+    # (word address, keep-mask) for words that share a per-frame field with persistent data.
+    # The mask is in N64 (big-endian) value order.
+    return [(ADDRS[ver]["gMarioStates"] + MS["intendedYaw"], 0x0000FFFF)]   # s16 intendedYaw | s16 invincTimer
+
+
+EXCLUDE_WORDS = _exclude_words("US")
+MASKED_WORDS = _masked_words("US")
 
 
 # CPU-timing artefacts (found with runs/acc/equiv_scan.py: 351 swaps of a ground-truth
@@ -47,13 +57,19 @@ MASKED_WORDS = [(_MARIO + MS["intendedYaw"], 0x0000FFFF)]   # s16 intendedYaw | 
 # The game never reads any of them to decide gameplay (a thread resumes from its own
 # callee-saved registers; the profiler is display-only), so two states that differ
 # only here have the same future. Excluded only by ``GameplayHasher(timing=False)``.
-_THREADS = (0x8033A730, 0x8033A8E0, 0x8033AA90, 0x8033AC40)   # OSThread ids 1, 3, 5, 4
-TIMING_REGIONS = [
-    *((t + 0x20, 0x190) for t in _THREADS),
-    (0x8033C390, 2 * 0x170),
-    (0x80202D90, 8),
-    (0x80206D90, 8),
-]
+def _timing_regions(ver: str) -> list[tuple[int, int]]:
+    d = ADDRS[ver]["gMarioStates"] - US["gMarioStates"]
+    threads = [t + d for t in (0x8033A730, 0x8033A8E0, 0x8033AA90, 0x8033AC40)]   # OSThread ids 1, 3, 5, 4
+    # the osGetTime() stamps in two thread stacks: US 0x80202D90/0x80206D90, JP 0x80203190/0x80207190
+    stack = (0x80202D90, 0x80206D90) if ver == "US" else (0x80203190, 0x80207190)
+    return [
+        *((t + 0x20, 0x190) for t in threads),
+        (0x8033C390 + d, 2 * 0x170),
+        *((a, 8) for a in stack),
+    ]
+
+
+TIMING_REGIONS = _timing_regions("US")
 
 
 class GameplayHasher:
@@ -64,9 +80,12 @@ class GameplayHasher:
     def __init__(self, rdram, timing: bool = True):
         self.ram = rdram
         regions, start = [], 0x80000000
-        skip = set(EXCLUDE_WORDS) | {a for a, _ in MASKED_WORDS}
+        self.version = ver = getattr(rdram, "sm64_version", "US")
+        masked = _masked_words(ver)
+        self.masked = masked
+        skip = set(_exclude_words(ver)) | {a for a, _ in masked}
         if not timing:
-            skip |= {a + k for a, n in TIMING_REGIONS for k in range(0, n, 4)}
+            skip |= {a + k for a, n in _timing_regions(ver) for k in range(0, n, 4)}
         for a in sorted(skip):
             if a > start:
                 regions.append((start, a - start))
@@ -77,7 +96,7 @@ class GameplayHasher:
 
     def __call__(self) -> int:
         h = self.ram.hash(self.regions)
-        for a, mask in MASKED_WORDS:
+        for a, mask in self.masked:
             h = (h * 0x100000001B3) ^ (self.ram.u32(a) & mask)
         return h & 0xFFFFFFFFFFFFFFFF
 

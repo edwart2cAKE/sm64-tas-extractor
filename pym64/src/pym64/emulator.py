@@ -334,6 +334,8 @@ class Emulator:
         if not ptr:
             raise EmulatorError("DebugMemGetPointer(RDRAM) returned NULL")
         self.rdram = RDRAM(ptr, 0x800000)
+        from .rom import SM64_MD5
+        self.rdram.sm64_version = SM64_MD5.get(self.rom_info.md5, "US")
         self._state_size = int(self.core.CoreStateMemSize())
         self._power_on = self.save_state()
         return self.rom_info
