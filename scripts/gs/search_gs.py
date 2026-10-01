@@ -127,7 +127,11 @@ def main():
     args_shift0 = args.pop("shift0", "0")
     args_resume = args.pop("resume", None)
     pilot_path, pilot_skip = args.pop("pilot", None), int(args.pop("pilot_skip", "0"))
-    global args_norepair, args_cma, args_maxrep
+    global args_norepair, args_cma, args_maxrep, args_back, args_gens
+    args_back = int(args.pop("back", str(RP_BACK)))
+    args_gens = int(args.pop("gens", "30"))
+    global args_force
+    args_force = args.pop("force", "0") == "1"
     args_norepair = args.pop("norepair", "0") == "1"
     args_cma = args.pop("cma", "1") == "1"
     args_maxrep = int(args.pop("maxrep", "200"))
@@ -167,8 +171,8 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     committed: list[int] = []
     repairs_all: list = []
-    rp = R.RepairParams(relative=RP_REL, abs_min=RP_ABS, back=RP_BACK, beyond=10, max_repairs=0 if args_norepair else args_maxrep,
-                        cma=args_cma)
+    rp = R.RepairParams(relative=RP_REL, abs_min=RP_ABS, back=args_back, beyond=10, generations=args_gens, max_repairs=0 if args_norepair else args_maxrep,
+                        cma=args_cma, force_cma=args_force)
     logs: list = []
     t0 = time.time()
     with Emulator(ROM) as emu, EmulatorPool(12, ROM) as pool:

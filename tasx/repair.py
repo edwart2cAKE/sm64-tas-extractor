@@ -64,6 +64,7 @@ class RepairParams:
     beam_mult: int = 3          # level 1: wider beam ...
     look_mult: int = 2          # ... and longer lookahead
     cma: bool = True            # level 2
+    force_cma: bool = False     # level 2 on every repair, not only when level 1 is still above the trigger
     extra: int = 8              # level 2 fitness: polls scored after the window
     popsize: int = 16
     generations: int = 30
@@ -398,7 +399,7 @@ def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S
             l2_cost = float("nan")
             escalate = (best_cost > rp.threshold if rp.relative is None
                         else best_cost / max(1, (e - b) + rp.extra) > triggers[0])
-            if rp.cma and escalate:
+            if rp.cma and (escalate or rp.force_cma):
                 l2_cost, raws, n_ev = optimise_window(runner, handle, intents_new, rp.extra, rp, rng)
                 evals += n_ev
                 if l2_cost < best_cost - 1e-9:
