@@ -23,7 +23,8 @@ include = ["tasx*"]
 # including pym64/, which has no [tool.ruff] / [tool.mypy] of its own.
 [tool.ruff]
 line-length = 120
-extend-exclude = ["pym64/third_party", "runs"]
+# scripts/gs: one-off drivers for a specific video (scratch-quality), not part of the gate
+extend-exclude = ["pym64/third_party", "runs", "scripts"]
 
 [tool.ruff.lint]
 # correctness-focused: pyflakes, pycodestyle errors/warnings, bugbear.

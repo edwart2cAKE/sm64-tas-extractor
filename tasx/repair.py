@@ -64,6 +64,7 @@ class RepairParams:
     beam_mult: int = 3          # level 1: wider beam ...
     look_mult: int = 2          # ... and longer lookahead
     cma: bool = True            # level 2
+    force_cma: bool = False     # level 2 on every repair, not only when level 1 is still above the trigger
     extra: int = 8              # level 2 fitness: polls scored after the window
     popsize: int = 16
     generations: int = 30
@@ -291,7 +292,8 @@ def optimise_window(runner, handle, seed_intents: list, extra: int, rp: RepairPa
 
 
 def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S.Params,
-           rp: Optional[RepairParams] = None, progress=None):
+           rp: Optional[RepairParams] = None, progress=None, external_stop: Optional[Callable] = None,
+           info: Optional[dict] = None, checkpoint: Optional[Callable] = None):
     """Beam search with desync detection and windowed repair.
 
     ``make_runner(params, state)`` returns a fresh runner (context manager) whose
@@ -320,8 +322,15 @@ def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S
         stopped: list[int] = []
         triggers: list[float] = []
 
-        def stop(res, pos=pos, stopped=stopped, last_end=last_repair_end, triggers=triggers):
+        def stop(res, pos=pos, stopped=stopped, last_end=last_repair_end, triggers=triggers, seg_state=seg_state,
+                 committed=committed):
             d = len(res.log)
+            if checkpoint is not None and d % 20 == 0:
+                checkpoint(committed + list(res.best.inputs()))
+            if external_stop is not None and external_stop(res, pos, seg_state):
+                if info is not None:
+                    info["external"] = True
+                return True
             if len(repairs) >= rp.max_repairs or d < rp.window or pos + d - last_end < rp.cooldown:
                 return False
             recent = [s.best_d0 for s in res.log[-rp.window:]]
@@ -344,6 +353,8 @@ def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S
             hist[pos + s.depth - 1] = s.best_d0
         evals += res.evals
         committed += res.best.inputs()
+        if info is not None and info.get("external"):
+            break
         if not stopped:
             break
 
@@ -388,7 +399,7 @@ def search(make_runner: Callable, emu, start: SaveState, n_polls: int, params: S
             l2_cost = float("nan")
             escalate = (best_cost > rp.threshold if rp.relative is None
                         else best_cost / max(1, (e - b) + rp.extra) > triggers[0])
-            if rp.cma and escalate:
+            if rp.cma and (escalate or rp.force_cma):
                 l2_cost, raws, n_ev = optimise_window(runner, handle, intents_new, rp.extra, rp, rng)
                 evals += n_ev
                 if l2_cost < best_cost - 1e-9:

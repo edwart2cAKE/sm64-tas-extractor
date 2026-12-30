@@ -26,6 +26,7 @@ class RDRAM:
     def __init__(self, ptr: int, size: int):
         self.base_ptr = int(ptr)          # host address of RDRAM (not the ptr() method)
         self.size = int(size)
+        self.sm64_version = "US"          # which SM64 address map applies (set by Emulator.load_rom)
         arr_t = ctypes.c_uint32 * (self.size // 4)
         self._carr = arr_t.from_address(self.base_ptr)
         #: zero-copy numpy view of RDRAM as host-endian uint32 words

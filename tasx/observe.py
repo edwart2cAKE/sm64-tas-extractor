@@ -31,6 +31,7 @@ import numpy as np
 
 from pym64 import Input, StaleFrameError
 
+from .locate import locate_cap
 from .sm64.state import ram_obs
 from .sm64.stick import yaw_dist
 
@@ -97,6 +98,7 @@ class Targets(dict):
     def __init__(self, *args, keep: "np.ndarray | None" = None, **kw):
         super().__init__(*args, **kw)
         self.keep = None if keep is None else np.asarray(keep, bool)
+        self.cap: "dict | None" = None      # vi -> Mario's cap (x, y, area) in the video (None = not used)
 
 
 def warm_up_renderer(emu, state) -> None:
@@ -131,13 +133,24 @@ def pixel_distance(a: np.ndarray, b: np.ndarray) -> float:
 class Scorer:
     """Distance between the emulator's current output and the target at the same VI."""
 
-    def __init__(self, kind: str, targets: dict[int, np.ndarray], clip: "float | None" = None):
+    def __init__(self, kind: str, targets: dict[int, np.ndarray], clip: "float | None" = None,
+                 slack: int = 0, slack_cost: float = 0.0, cap_weight: float = 0.0, cap_clip: float = 40.0):
         if kind not in ("ram", "pixel"):
             raise ValueError(kind)
         self.kind = kind
         self.clip = clip                    # cap on one poll's distance (None = no cap)
+        # timing slack (pixel): compare with the targets within +-slack VIs and take
+        # the best, plus slack_cost per VI of offset. Another emulator lags on other
+        # frames (SM64 drops to 20 fps in heavy scenes), so the video's VI for a
+        # poll drifts by a VI or two against ours between loads.
+        self.slack, self.slack_cost = slack, slack_cost
         self.targets = targets
         self.keep = getattr(targets, "keep", None)     # see Targets
+        # Mario's cap position (tasx/locate.py): the 80x60 features carry Mario as a few
+        # cells, so a hop a poll off barely shows. cap_weight x (pixels between the
+        # emulator's cap and the video's, capped at cap_clip) is added to the distance.
+        self.cap_weight, self.cap_clip = cap_weight, cap_clip
+        self.cap = getattr(targets, "cap", None)       # vi -> (x, y, area) or None, see Targets
 
     def observe(self, emu, g):
         if self.kind == "ram":
@@ -149,8 +162,35 @@ class Scorer:
         except StaleFrameError:
             return None
 
+    def _cap_dist(self, ecap, tcap) -> float:
+        if ecap is None and tcap is None:
+            return 0.0
+        if ecap is None or tcap is None:
+            return 0.5 * self.cap_clip                 # Mario visible in only one of them
+        return min(float(np.hypot(ecap[0] - tcap[0], ecap[1] - tcap[1])), self.cap_clip)
+
     def distance(self, emu, g) -> "float | None":
-        tgt = self.targets.get(emu.vi_count)
+        vi = emu.vi_count
+        if self.slack and self.kind == "pixel":
+            near = [(k, self.targets[vi + k]) for k in range(-self.slack, self.slack + 1) if vi + k in self.targets]
+            if not near:
+                return None
+            obs = self.observe(emu, g)
+            if obs is None:
+                return None
+            if self.cap_weight > 0 and self.cap is not None:
+                ecap = locate_cap(emu.get_frame())
+                best = float("inf")
+                for k, t in near:
+                    pd = pixel_distance(obs, t)
+                    if self.clip is not None:
+                        pd = min(pd, self.clip)
+                    cd = self._cap_dist(ecap, self.cap.get(vi + k))
+                    best = min(best, pd + self.slack_cost * abs(k) + self.cap_weight * cd)
+                return best
+            d = min(pixel_distance(obs, t) + self.slack_cost * abs(k) for k, t in near)
+            return d if self.clip is None else min(d, self.clip)
+        tgt = self.targets.get(vi)
         if tgt is None:
             return None
         obs = self.observe(emu, g)

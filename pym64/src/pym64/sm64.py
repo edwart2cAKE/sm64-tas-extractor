@@ -22,7 +22,7 @@ under "verified" was also checked in this emulator by running the game (see
 * ``gMarioStates->controller`` 0x8033AF90 (``gControllers[0]``): rawStickX/Y
   equal the injected stick values.
 
-Only the US version (md5 20B854B2...) is mapped.
+The US version (md5 20B854B2...) and the JP 1.0 version (md5 85D61F55...) are mapped.
 """
 from __future__ import annotations
 
@@ -45,6 +45,16 @@ US = {
     "gRandomSeed16": 0x8038EEE0,
     "gControllers": 0x8033AF90,
 }
+
+# Japanese 1.0 (the version 16-star RTA runs use). Found by scanning the running game
+# (runs/gs/jp_probe*.py): bss symbols (main.c and after) sit 0x1370 lower than in the US
+# build, .data symbols 0xF40 lower; the struct layouts are the same. gArctanTable is at
+# the same address in both. Verified: gMarioStates (health/lives/marioObj), the
+# controller pointer, gGlobalTimer/gNumVblanks (per-poll and per-VI counters).
+_JP_BSS, _JP_DATA = -0x1370, -0xF40
+JP = {k: v + (_JP_DATA if k in ("gGlobalTimer", "gNumVblanks", "gCurrLevelNum") else _JP_BSS)
+      for k, v in US.items() if k not in ("gMarioObject", "gRandomSeed16")}
+ADDRS = {"US": US, "JP": JP}
 
 # struct MarioState offsets (decomp include/types.h)
 MS = {
@@ -120,35 +130,38 @@ class SM64:
             from .rom import SM64_MD5
 
             ver = SM64_MD5.get(info.md5)
-            if ver != "US":
-                raise ValueError(f"only the SM64 US ROM is mapped (got md5 {info.md5}, version {ver})")
-        self.addr = dict(US)
-        self.m = US["gMarioStates"]
+            if ver not in ADDRS:
+                raise ValueError(f"only the SM64 US and JP ROMs are mapped (got md5 {info.md5}, version {ver})")
+        else:
+            ver = getattr(self.ram, "sm64_version", "US")
+        self.version = ver
+        self.addr = dict(ADDRS[ver])
+        self.m = self.addr["gMarioStates"]
 
     # -- globals -------------------------------------------------------------
     @property
     def global_timer(self) -> int:
-        return self.ram.u32(US["gGlobalTimer"])
+        return self.ram.u32(self.addr["gGlobalTimer"])
 
     @property
     def num_vblanks(self) -> int:
-        return self.ram.u32(US["gNumVblanks"])
+        return self.ram.u32(self.addr["gNumVblanks"])
 
     @property
     def rng(self) -> int:
-        return self.ram.u16(US["gRandomSeed16"])
+        return self.ram.u16(self.addr["gRandomSeed16"])
 
     @property
     def level(self) -> int:
-        return self.ram.s16(US["gCurrLevelNum"])
+        return self.ram.s16(self.addr["gCurrLevelNum"])
 
     @property
     def area_index(self) -> int:
-        return self.ram.s16(US["gCurrAreaIndex"])
+        return self.ram.s16(self.addr["gCurrAreaIndex"])
 
     @property
     def course(self) -> int:
-        return self.ram.s16(US["gCurrCourseNum"])
+        return self.ram.s16(self.addr["gCurrCourseNum"])
 
     # -- Mario ---------------------------------------------------------------
     def field(self, name: str) -> int:
@@ -194,7 +207,7 @@ class SM64:
         return self.ram.s16(cam + CAMERA_YAW)
 
     def controller(self) -> dict:
-        c = US["gControllers"]
+        c = self.addr["gControllers"]
         return {
             "raw_x": self.ram.s16(c + CTRL_RAW_X), "raw_y": self.ram.s16(c + CTRL_RAW_Y),
             "stick_x": self.ram.f32(c + CTRL_STICK_X), "stick_y": self.ram.f32(c + CTRL_STICK_Y),
